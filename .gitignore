@@ -1,0 +1,22 @@
+# Build outputs & disk images
+*.o
+*.img
+*.iso
+*.vmdk
+kernel.elf
+kernel.pe
+iso_root/
+
+# Test scripts, screenshots & logs
+*.py
+*.png
+*.ppm
+*.log
+qemu_*.txt
+cd1_root/
+cd2_root/
+test_iso_root/
+
+# Local toolchain & backup archives
+grub-2.16/
+working versions/
