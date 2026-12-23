@@ -1,5 +1,6 @@
 #include "app_run.hpp"
 #include "../../kernel/core/string.h"
+#include "../../kernel/gui/gui.h"
 #include "app_terminal.hpp"
 
 static char run_text[64] = "";
@@ -55,6 +56,12 @@ static void execute_run_cmd(void) {
         open_app(APP_TASKMGR);
     } else if (!my_strcmp(cmd, "ctrlpanel") || !my_strcmp(cmd, "control")) {
         open_app(APP_CTRLPANEL);
+    } else if (!my_strcmp(cmd, "doom")) {
+        open_app(APP_DOOM);
+    } else if (!my_strcmp(cmd, "mediaplayer") || !my_strcmp(cmd, "media")) {
+        open_app(APP_MEDIAPLAYER);
+    } else if (!my_strcmp(cmd, "triplefault")) {
+        cpu_triple_fault();
     } else if (!my_strcmp(cmd, "fastfetch") || !my_strcmp(cmd, "fetch")) {
         open_app(APP_TERMINAL);
         term_exec("fastfetch");
@@ -97,15 +104,10 @@ void draw_run(struct Window* w) {
     gui_hline(bx, by + bh - 1, bw, 0xFFFFFF); gui_vline(bx + bw - 1, by, bh, 0xFFFFFF);
 
     /* Render text with max clipping */
-    int c_adv = font_loaded ? 9 : 8;
-    int max_chars = (bw - 16) / c_adv;
-    for (int i = 0; i < run_text_len && i < max_chars; i++) {
-        gui_char(run_text[i], bx + 6 + i * c_adv, by + 4, 0x000000, 0xFFFFFF);
-    }
+    int cur_x = gui_input_draw(run_text, bx + 6, by + 4, bw - 12, 0x000000, 0xFFFFFF, run_text_len);
 
     /* Blinking text cursor */
     if ((ticks / 35) & 1) {
-        int cur_x = bx + 6 + (run_text_len < max_chars ? run_text_len : max_chars) * c_adv;
         gui_vline(cur_x, by + 3, bh - 6, 0x000000);
     }
 
@@ -137,7 +139,7 @@ void run_key(char c) {
         return;
     }
 
-    if (c >= 32 && c <= 126 && run_text_len < 55) {
+    if (is_brick_printable((u8)c) && run_text_len < 55) {
         run_text[run_text_len++] = c;
         run_text[run_text_len] = 0;
     }
