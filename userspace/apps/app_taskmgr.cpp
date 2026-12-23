@@ -2,6 +2,9 @@
 #include "../../kernel/core/string.h"
 #include "../../kernel/drivers/drv_ide.h"
 
+extern "C" int  doom_is_running(void);
+extern "C" void doom_quit_session(void);
+
 static int taskmgr_tab = 0; /* 0 = Processes, 1 = Performance */
 static int taskmgr_sel = -1;
 
@@ -26,6 +29,9 @@ static u32 get_app_memory_kb(int app_id) {
         case APP_FILEPROPS: return 24;
         case APP_BMPVIEW:   return 512;
         case APP_SAVEAS:    return 32;
+        case APP_DOOM:      return 16384;
+        case APP_MEDIAPLAYER: return 2048;
+        case APP_RECYCLEBIN: return 512;
         default:            return 48;
     }
 }
@@ -46,6 +52,9 @@ static const char* get_app_proc_name(int app_id) {
         case APP_FILEPROPS: return "Properties (fileprops.exe)";
         case APP_BMPVIEW:   return "Image Viewer (bmpview.exe)";
         case APP_SAVEAS:    return "Save Dialog (saveas.exe)";
+        case APP_DOOM:      return "DOOM (doom.exe)";
+        case APP_MEDIAPLAYER: return "Media Player (mplayer.exe)";
+        case APP_RECYCLEBIN: return "Recycle Bin";
         default:            return "Application";
     }
 }
@@ -110,6 +119,7 @@ void draw_taskmgr(struct Window* w) {
     for (int i = 0; i < nwins; i++) {
         win_mem_kb += get_app_memory_kb(wins[i].app_id);
     }
+    if (doom_is_running()) win_mem_kb += 16384;
     u32 total_used_kb = sys_mem_kb + win_mem_kb;
     u32 total_used_mb = (total_used_kb + 1023) / 1024;
     u32 ram_total = total_ram_mb ? total_ram_mb : 128;
@@ -119,7 +129,7 @@ void draw_taskmgr(struct Window* w) {
 
     /* Dynamic CPU usage: 92-97% idle, active usage fluctuates realistically */
     u32 t_phase = (ticks / 50) % 5;
-    int cpu_active = 2 + (int)t_phase;
+    int cpu_active = 2 + (int)t_phase + (doom_is_running() ? 12 : 0);
     if (nwins > 2) cpu_active += (nwins - 2);
     if (cpu_active > 35) cpu_active = 35;
     int cpu_idle = 100 - cpu_active;
@@ -177,7 +187,8 @@ void draw_taskmgr(struct Window* w) {
         };
 
         int row_y = vy + 2;
-        int total_rows = 5 + nwins;
+        int has_doom = doom_is_running() ? 1 : 0;
+        int total_rows = 5 + nwins + has_doom;
 
         /* Clip to list area */
         gui_set_clip(vx + 1, vy + 1, vw - 2, vh - 2);
@@ -204,7 +215,7 @@ void draw_taskmgr(struct Window* w) {
                 itoa(cpu_buf, (u32)sys_procs[r].cpu);
                 itoa(mem_buf, sys_procs[r].mem_kb);
                 status_str = sys_procs[r].status;
-            } else {
+            } else if (r < 5 + nwins) {
                 int wi = r - 5;
                 pname = get_app_proc_name(wins[wi].app_id);
                 itoa(pid_buf, (u32)(100 + wi));
@@ -219,6 +230,13 @@ void draw_taskmgr(struct Window* w) {
                 } else {
                     status_str = "Running";
                 }
+            } else {
+                pname = "DOOM (doom.exe)";
+                itoa(pid_buf, (u32)(100 + nwins));
+                itoa(cpu_buf, 12);
+                itoa(mem_buf, 16384);
+                status_str = "Suspended";
+                stat_c = is_sel ? 0xFFFF80 : 0x804000;
             }
 
             int ri = my_strlen(cpu_buf);
@@ -473,11 +491,30 @@ void taskmgr_click(struct Window* w, int mx, int my) {
         /* Action Buttons */
         int btn_y = vy + vh + 6;
 
-        /* End Task Button */
-        if (mx >= cx + cw - 92 && mx < cx + cw - 8 && my >= btn_y && my < btn_y + 22) {
+        /* Switch To Button */
+        if (mx >= cx + cw - 180 && mx < cx + cw - 100 && my >= btn_y && my < btn_y + 22) {
             if (taskmgr_sel >= 5 && taskmgr_sel < 5 + nwins) {
                 int win_idx = taskmgr_sel - 5;
+                wins[win_idx].minimized = 0;
+                wins[win_idx].visible = 1;
+                win_raise(win_idx);
+            } else if (doom_is_running() && taskmgr_sel == 5 + nwins) {
+                open_app(APP_DOOM);
+            }
+            return;
+        }
+
+        /* End Task Button */
+        if (mx >= cx + cw - 92 && mx < cx + cw - 8 && my >= btn_y && my < btn_y + 22) {
+            if (taskmgr_sel >= 0 && taskmgr_sel < 5) {
+                /* Killing a critical system process triggers BSOD */
+                kernel_bsod("CRITICAL_PROCESS_DIED", 0x000000EFu, (u32)taskmgr_sel, 0);
+            } else if (taskmgr_sel >= 5 && taskmgr_sel < 5 + nwins) {
+                int win_idx = taskmgr_sel - 5;
                 win_close(win_idx);
+                taskmgr_sel = -1;
+            } else if (doom_is_running() && taskmgr_sel == 5 + nwins) {
+                doom_quit_session();
                 taskmgr_sel = -1;
             }
             return;
