@@ -64,7 +64,9 @@ struct BrickOSConfig {
     char computer_name[32];
     char password[32];     /* stored as plaintext (simple OS, no security claim) */
     u32 resolution;        /* 0=800x600 1=1024x768 2=1280x960 3=640x480 */
-    u8   reserved[384];    /* pad to 512 bytes */
+    char wallpaper_name[48];
+    u32 wallpaper_dir;
+    u8   reserved[332];    /* pad to 512 bytes */
 };
 
 int  brickos_save_config(const struct BrickOSConfig* cfg);
