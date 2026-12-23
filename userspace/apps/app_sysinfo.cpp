@@ -5,7 +5,7 @@ void draw_sysinfo(struct Window* w) {
     int px = win_client_x(w), py = win_client_y(w);
 
     gui_print("BrickOS", px, py, 0x000080); py += 20;
-    gui_print("OS Version: 2.0", px, py, 0x000000); py += 16;
+    gui_print("OS Version: 3.0", px, py, 0x000000); py += 16;
     gui_print("Vendor:     FlatronTech", px, py, 0x000000); py += 16;
 
     char cpubrand[50];
