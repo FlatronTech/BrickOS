@@ -14,8 +14,14 @@ static int bmpview_loaded = 0, bmpview_w = 0, bmpview_h = 0;
 static int bmpview_bpp = 0;
 static u32 bmpview_data_off = 54;
 static int bmpview_flipped = 1;
+static int bmpview_dir_clust = 0;
+static int bmpview_is_argb = 0;
+#define BMPVIEW_ARGB_BUF ((u32*)(safe_mem_base + 0x700000u))
+
+extern "C" int brick_decode_image(const unsigned char* data, int len, int* out_w, int* out_h, unsigned int* out_argb, int max_pixels);
 
 void open_bmp_viewer_at(const char* filename, int dir_clust) {
+    bmpview_dir_clust = dir_clust;
     int i = 0;
     while (filename[i] && i < 47) {
         bmpview_file[i] = filename[i];
@@ -24,6 +30,7 @@ void open_bmp_viewer_at(const char* filename, int dir_clust) {
     bmpview_file[i] = 0;
 
     bmpview_loaded = 0;
+    bmpview_is_argb = 0;
     bmpview_w = 0;
     bmpview_h = 0;
     bmpview_bpp = 0;
@@ -47,6 +54,11 @@ void open_bmp_viewer_at(const char* filename, int dir_clust) {
 
         if (bmpview_w > 0 && bmpview_h > 0 && (bmpview_bpp == 8 || bmpview_bpp == 24 || bmpview_bpp == 32)) {
             bmpview_loaded = 1;
+        }
+    } else if (n > 0) {
+        if (brick_decode_image(BMPVIEW_BUF, n, &bmpview_w, &bmpview_h, BMPVIEW_ARGB_BUF, 800 * 600)) {
+            bmpview_loaded = 1;
+            bmpview_is_argb = 1;
         }
     }
 
@@ -99,6 +111,16 @@ void draw_bmpview(struct Window* w) {
 
     int bpp_bytes = fbpp / 8;
 
+    if (bmpview_is_argb) {
+        for (int y = 0; y < max_h; y++) {
+            int dy = py0 + 1 + y;
+            if (dy < 0 || dy >= fh) continue;
+            u32* srow = BMPVIEW_ARGB_BUF + y * bmpview_w;
+            for (int x = 0; x < max_w; x++) {
+                gui_pixel(px + 1 + x, dy, srow[x]);
+            }
+        }
+    } else {
     /* Blit BMP rows to display backbuffer */
     for (int y = 0; y < max_h; y++) {
         int src_y = bmpview_flipped ? (bmpview_h - 1 - y) : y;
@@ -136,6 +158,7 @@ void draw_bmpview(struct Window* w) {
             }
         }
     }
+    }
 
     /* Status bar at bottom */
     char info[48];
@@ -154,5 +177,16 @@ void draw_bmpview(struct Window* w) {
     gui_rect(px, py0 + ch - 18, cw, 18, 0x1E1E1E);
     gui_hline(px, py0 + ch - 19, cw, 0x505050);
     gui_print(info, px + 6, py0 + ch - 15, 0xE0E0E0);
+    if (bmpview_loaded && cw > 150) {
+        gui_btn(px + cw - 104, py0 + ch - 17, 100, 15, "Set Wallpaper", 0);
+    }
+}
+
+void bmpview_click(struct Window* w, int mx, int my) {
+    if (!bmpview_loaded) return;
+    int px = win_client_x(w), py0 = win_client_y(w), cw = win_client_w(w), ch = win_client_h(w);
+    if (cw > 150 && mx >= px + cw - 104 && mx < px + cw - 4 && my >= py0 + ch - 17 && my < py0 + ch - 2) {
+        set_desktop_wallpaper(bmpview_file, bmpview_dir_clust);
+    }
 }
 
