@@ -5,6 +5,7 @@
 #include "../drivers/fat.h"
 #include "../drivers/drv_ide.h"
 #include "../drivers/drv_display.h"
+#include "../drivers/drv_sound.h"
 #include "../../userspace/apps/apps.hpp"
 #include "../../userspace/apps/app_explorer.hpp"
 #include "../../userspace/apps/app_brickver.hpp"
@@ -13,6 +14,56 @@
 #include "../../userspace/apps/app_bmpview.hpp"
 #include "../../userspace/apps/app_ctrlpanel.hpp"
 #include "../../userspace/apps/app_notepad.hpp"
+#include "../../userspace/apps/app_mediaplayer.hpp"
+#include "../../userspace/apps/app_recyclebin.hpp"
+#include "../../userspace/apps/app_imgopen.hpp"
+extern void doom_start_fullscreen(void);
+extern int  doom_is_running(void);
+extern void doom_quit_session(void);
+
+static void shutdown_delay_ticks(u32 dt) {
+    u32 target = ticks + dt;
+    while ((int)(ticks - target) < 0) __asm__ volatile("hlt");
+}
+
+static void draw_power_screen(const char* title_msg, const char* status_msg) {
+    gui_reset_clip();
+    gui_rect(0, 0, fw, fh, 0x004080);
+    int bw = 340, bh = 110;
+    int bx = (fw - bw) / 2, by = (fh - bh) / 2;
+    gui_rect(bx, by, bw, bh, 0xC0C0C0);
+    gui_hline(bx, by, bw, 0xFFFFFF); gui_vline(bx, by, bh, 0xFFFFFF);
+    gui_hline(bx, by + bh - 1, bw, 0x404040); gui_vline(bx + bw - 1, by, bh, 0x404040);
+    gui_rect(bx + 3, by + 3, bw - 6, 20, 0x000080);
+    gui_print("BrickOS 3.0", bx + 10, by + 5, 0xFFFFFF);
+    gui_print(title_msg, bx + 20, by + 36, 0x000000);
+    gui_print(status_msg, bx + 20, by + 62, 0x404040);
+    gui_flip();
+}
+
+static void initiate_graceful_power(int is_restart) {
+    const char* hdr = is_restart ? "BrickOS is restarting..." : "BrickOS is shutting down...";
+    draw_power_screen(hdr, "Closing applications...");
+    while (nwins > 0) win_close(nwins - 1);
+    if (doom_is_running()) doom_quit_session();
+    shutdown_delay_ticks(25);
+
+    draw_power_screen(hdr, "Stopping audio & services...");
+    sound_play(SOUND_LOGOUT);
+    shutdown_delay_ticks(45);
+    sound_set_muted(1);
+
+    draw_power_screen(hdr, "Saving settings & flushing disk...");
+    save_config_to_disk();
+    fat_flush_to_hdd();
+    shutdown_delay_ticks(25);
+
+    if (is_restart) outb(0x64, 0xFE);
+    else system_shutdown();
+}
+
+static void initiate_graceful_shutdown(void) { initiate_graceful_power(0); }
+static void initiate_graceful_restart(void)  { initiate_graceful_power(1); }
 
 struct Window wins[MAX_WINS];
 int nwins = 0;
@@ -20,14 +71,126 @@ static int drag_win = -1, drag_ox = 0, drag_oy = 0;
 static int resize_win = -1, resize_ox = 0, resize_oy = 0;
 u32 desktop_color = 0x008080;
 
+/* Deferred sound: set by event handlers, played after gui_flip() so the
+ * UI is already redrawn before we block on audio DMA. -1 = nothing queued. */
+static int pending_sound = -1;
+static void snd_queue(int id) { if (pending_sound < 0) pending_sound = id; }
+
 char user_name[32] = "User";
 char computer_name[32] = "BRICK-PC";
 char password[32] = "";
 int oobe_done = 0;
 int user_logged_in = 0;
 u32 saved_resolution = 2; /* 0=1280x960 1=1024x768 2=800x600 3=640x480 */
+int wallpaper_loaded = 0;
+char wallpaper_name[48] = "";
+static u32 wallpaper_dir = 0;
+static u32* wp_buf = 0;
+static int wp_w = 0, wp_h = 0;
 
-static int login_pwd_len = 0;
+void clear_desktop_wallpaper(void) {
+    wallpaper_loaded = 0;
+    wallpaper_name[0] = 0;
+    wallpaper_dir = 0;
+    save_config_to_disk();
+}
+
+extern int brick_decode_image(const unsigned char* data, int len, int* out_w, int* out_h, unsigned int* out_argb, int max_pixels);
+
+void set_desktop_wallpaper(const char* filename, int dir_clust) {
+    if (!filename || !filename[0]) return;
+    u8* tmp = (u8*)(safe_mem_base + 0xB80000u);
+    int max_sz = 4 * 1024 * 1024;
+    int n = (dir_clust > 0) ? fat_read_file_in(dir_clust, filename, tmp, max_sz)
+                            : fat_read_file(filename, tmp, max_sz);
+    if (n < 0 && dir_clust > 0) n = fat_read_file(filename, tmp, max_sz);
+    if (n <= 0) {
+        snd_queue(SOUND_ERROR);
+        return;
+    }
+
+    if (n >= 54 && tmp[0] == 'B' && tmp[1] == 'M') {
+        /* Fast native BMP path */
+    } else {
+        /* PNG / JPG path via stb_image */
+        u32* dec = (u32*)0x1B00000;
+        int dw = 0, dh = 0;
+        if (!brick_decode_image(tmp, n, &dw, &dh, dec, 1280 * 960)) {
+            snd_queue(SOUND_ERROR);
+            return;
+        }
+        wp_buf = dec;
+        wp_w = dw;
+        wp_h = dh;
+        int ni = 0;
+        while (filename[ni] && ni < 47) { wallpaper_name[ni] = filename[ni]; ni++; }
+        wallpaper_name[ni] = 0;
+        wallpaper_dir = (u32)(dir_clust > 0 ? dir_clust : 0);
+        wallpaper_loaded = 1;
+        save_config_to_disk();
+        snd_queue(SOUND_NOTIFY);
+        return;
+    }
+
+    int bw = (int)((u32)tmp[18] | ((u32)tmp[19] << 8) | ((u32)tmp[20] << 16) | ((u32)tmp[21] << 24));
+    int bh_raw = (int)((u32)tmp[22] | ((u32)tmp[23] << 8) | ((u32)tmp[24] << 16) | ((u32)tmp[25] << 24));
+    int bh = bh_raw < 0 ? -bh_raw : bh_raw;
+    int flipped = (bh_raw > 0);
+    int bpp = tmp[28] | (tmp[29] << 8);
+    u32 data_off = (u32)tmp[10] | ((u32)tmp[11] << 8) | ((u32)tmp[12] << 16) | ((u32)tmp[13] << 24);
+    if (data_off < 54 || data_off >= (u32)max_sz) data_off = 54;
+    if (bw <= 0 || bh <= 0 || (bpp != 8 && bpp != 24 && bpp != 32)) {
+        snd_queue(SOUND_ERROR);
+        return;
+    }
+
+    int pxsz = (bpp == 8) ? 1 : (bpp / 8);
+    int stride = ((bw * pxsz + 3) / 4) * 4;
+    const u8* pal = tmp + 54;
+    u32 dib_sz = (u32)tmp[14] | ((u32)tmp[15] << 8) | ((u32)tmp[16] << 16) | ((u32)tmp[17] << 24);
+    if (dib_sz >= 40 && dib_sz < 128) pal = tmp + 14 + dib_sz;
+
+    if (total_ram_mb >= 32) {
+        wp_buf = (u32*)0x1B00000;
+        wp_w = fw;
+        wp_h = fh - TASKBAR_H;
+    } else {
+        wp_buf = (u32*)0x980000;
+        wp_w = 400;
+        wp_h = 300;
+    }
+    if (wp_w <= 0 || wp_h <= 0) return;
+
+    for (int dy = 0; dy < wp_h; dy++) {
+        int sy = (dy * bh) / wp_h;
+        int src_y = flipped ? (bh - 1 - sy) : sy;
+        if (src_y < 0) src_y = 0;
+        if (src_y >= bh) src_y = bh - 1;
+        u32 roff = data_off + (u32)src_y * (u32)stride;
+        if (roff + (u32)bw * (u32)pxsz > (u32)max_sz) continue;
+        const u8* row = tmp + roff;
+        u32* dst = wp_buf + dy * wp_w;
+        for (int dx = 0; dx < wp_w; dx++) {
+            int sx = (dx * bw) / wp_w;
+            u8 r, g, b;
+            if (bpp == 8) {
+                u8 idx = row[sx];
+                b = pal[idx * 4 + 0]; g = pal[idx * 4 + 1]; r = pal[idx * 4 + 2];
+            } else {
+                b = row[sx * pxsz + 0]; g = row[sx * pxsz + 1]; r = row[sx * pxsz + 2];
+            }
+            dst[dx] = ((u32)r << 16) | ((u32)g << 8) | (u32)b;
+        }
+    }
+
+    int ni = 0;
+    while (filename[ni] && ni < 47) { wallpaper_name[ni] = filename[ni]; ni++; }
+    wallpaper_name[ni] = 0;
+    wallpaper_dir = (u32)(dir_clust > 0 ? dir_clust : 0);
+    wallpaper_loaded = 1;
+    save_config_to_disk();
+    snd_queue(SOUND_NOTIFY);
+}static int login_pwd_len = 0;
 static char login_pwd_buf[32];
 static int login_failed = 0;
 static int oobe_field = 0;
@@ -41,6 +204,8 @@ void save_config_to_disk(void) {
     cfg.oobe_done     = (u32)oobe_done;
     cfg.desktop_color = desktop_color;
     cfg.resolution    = saved_resolution;
+    my_memcpy(cfg.wallpaper_name, wallpaper_name, 48);
+    cfg.wallpaper_dir = wallpaper_dir;
     my_memcpy(cfg.user_name,     user_name,     32);
     my_memcpy(cfg.computer_name, computer_name, 32);
     my_memcpy(cfg.password,      password,      32);
@@ -54,6 +219,9 @@ static int load_config_from_disk(void) {
     oobe_done        = (int)cfg.oobe_done;
     desktop_color    = cfg.desktop_color;
     saved_resolution = cfg.resolution;
+    my_memcpy(wallpaper_name, cfg.wallpaper_name, 48);
+    wallpaper_name[47] = 0;
+    wallpaper_dir = cfg.wallpaper_dir;
     my_memcpy(user_name,     cfg.user_name,     32);
     my_memcpy(computer_name, cfg.computer_name, 32);
     my_memcpy(password,      cfg.password,      32);
@@ -436,6 +604,26 @@ void open_app(int app_id) {
             win_new(APP_SETUP, 140, 60, 490, 350, "BrickOS Setup");
             setup_init();
             break;
+        case APP_MEDIAPLAYER: {
+            int wi = win_new(APP_MEDIAPLAYER, 160, 70, 440, 285, "Media Player");
+            if (wi >= 0) { mediaplayer_init(); }
+            break;
+        }
+        case APP_DOOM: {
+            doom_start_fullscreen();
+            mouse_btn = 0;
+            break;
+        }
+        case APP_RECYCLEBIN: {
+            int wi = win_new(APP_RECYCLEBIN, 150, 80, 420, 270, "Recycle Bin");
+            if (wi >= 0) { recyclebin_init(); }
+            break;
+        }
+        case APP_IMGOPEN: {
+            int wi = win_new(APP_IMGOPEN, 120, 60, 500, 330, "Choose Image");
+            if (wi >= 0) { imgopen_init(); }
+            break;
+        }
         default: break;
     }
 }
@@ -503,10 +691,11 @@ static struct DesktopIcon desk_icons[MAX_DESK_ICONS] = {
     {24, 275, DESK_APP, APP_NOTEPAD,   "Notepad",       "", 0, 1},
     {24, 360, DESK_APP, APP_PAINT,     "Paint",         "", 0, 1},
     {24, 445, DESK_APP, APP_CALC,      "Calculator",    "", 0, 1},
-    {110, 20, DESK_APP, APP_TERMINAL,  "Terminal",      "", 0, 1},
-    {110,105, DESK_APP, APP_BRICKVER,  "About",         "", 0, 1}
+    {110, 20, DESK_APP, APP_TERMINAL,   "Terminal",      "", 0, 1},
+    {110,105, DESK_APP, APP_BRICKVER,   "About",         "", 0, 1},
+    {110,190, DESK_APP, APP_RECYCLEBIN, "Recycle Bin",   "", 0, 1}
 };
-static int num_desk_icons = 8;
+static int num_desk_icons = 9;
 
 static int desk_sel = -1;
 static int desk_last = -1;
@@ -654,6 +843,30 @@ static void draw_icon_paint(int x, int y) {
     gui_rect(x + 14, y + 27, 3, 2, 0xC0C0C0);
     gui_rect(x + 12, y + 28, 3, 2, 0x202020);
     gui_pixel(x + 11, y + 29, 0xE01010);
+}
+
+static void draw_icon_recyclebin(int x, int y) {
+    /* Classic metal wastebasket (full with papers if recycle_count() > 0) */
+    int full = (recycle_count() > 0);
+    if (full) {
+        gui_rect(x + 8, y + 3, 7, 6, 0xFFFFFF);
+        gui_rect(x + 15, y + 4, 8, 6, 0xFFFFC0);
+        gui_hline(x + 9, y + 5, 5, 0xA0A0A0);
+        gui_hline(x + 16, y + 6, 5, 0xA0A0A0);
+    }
+    /* Rim */
+    gui_rect(x + 6, y + 7, 20, 3, 0xD0D0D0);
+    gui_hline(x + 6, y + 7, 20, 0xFFFFFF);
+    gui_hline(x + 6, y + 9, 20, 0x606060);
+    /* Basket body */
+    gui_rect(x + 8, y + 10, 16, 18, 0xA0A0A0);
+    gui_vline(x + 8, y + 10, 18, 0xE0E0E0);
+    gui_vline(x + 23, y + 10, 18, 0x404040);
+    gui_hline(x + 8, y + 27, 16, 0x404040);
+    /* Vertical mesh ribs */
+    for (int rx = x + 11; rx <= x + 20; rx += 3) {
+        gui_vline(rx, y + 12, 13, 0x606060);
+    }
 }
 
 static void draw_icon_calc(int x, int y) {
@@ -953,7 +1166,11 @@ static void desktop_delete_icon(int idx) {
     struct DesktopIcon* d = &desk_icons[idx];
     if (d->locked) return;
     if ((d->kind == DESK_FILE || d->kind == DESK_FOLDER) && d->target[0]) {
-        fat_delete_in(d->dir_clust, d->target);
+        if (d->kind == DESK_FILE) {
+            recycle_move_to_bin(d->dir_clust, d->target);
+        } else {
+            fat_delete_in(d->dir_clust, d->target);
+        }
     }
     for (int i = idx; i < num_desk_icons - 1; i++) {
         desk_icons[i] = desk_icons[i + 1];
@@ -1005,7 +1222,8 @@ void desktop_add_file_icon(const char* name, int dir_clust) {
     }
     int sx = 200 + (num_desk_icons % 5) * 86;
     int sy = 20 + (num_desk_icons / 5) * 85;
-    desktop_add_icon(sx, sy, DESK_FILE, is_ext_ci(name, "BMP") ? APP_BMPVIEW : APP_NOTEPAD, name, name, dir_clust);
+    int is_img = is_ext_ci(name, "BMP") || is_ext_ci(name, "PNG") || is_ext_ci(name, "JPG") || is_ext_ci(name, "JPEG");
+    desktop_add_icon(sx, sy, DESK_FILE, is_img ? APP_BMPVIEW : APP_NOTEPAD, name, name, dir_clust);
 }
 
 static void desktop_start_rename(int idx) {
@@ -1088,7 +1306,8 @@ void draw_desk_icons(void) {
         int x = d->x, y = d->y;
 
         if (d->kind == DESK_FILE || (d->kind == DESK_SHORTCUT && d->target[0] && d->app_id != APP_EXPLORER)) {
-            if (is_ext_ci(d->target, "BMP")) draw_icon_desk_bmp(x, y);
+            if (is_ext_ci(d->target, "BMP") || is_ext_ci(d->target, "PNG") ||
+                is_ext_ci(d->target, "JPG") || is_ext_ci(d->target, "JPEG")) draw_icon_desk_bmp(x, y);
             else if (is_ext_ci(d->target, "BIN")) draw_icon_desk_bin(x, y);
             else draw_icon_desk_file(x, y);
         } else if (d->kind == DESK_FOLDER) {
@@ -1110,6 +1329,8 @@ void draw_desk_icons(void) {
             draw_icon_terminal(x, y);
         } else if (d->app_id == APP_BRICKVER) {
             draw_icon_brickver(x, y);
+        } else if (d->app_id == APP_RECYCLEBIN) {
+            draw_icon_recyclebin(x, y);
         } else {
             draw_icon_welcome(x, y);
         }
@@ -1137,6 +1358,27 @@ void draw_desk_icons(void) {
 }
 
 static int start_menu = 0;
+static int vol_popup_open = 0;
+static int alttab_open = 0;
+static int alttab_idx = 0;
+static int cal_popup_open = 0;
+static int cal_view_month = 0;
+static int cal_view_year = 0;
+
+static int cal_is_leap(int y) {
+    return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+}
+static int cal_days_in_month(int m, int y) {
+    static const int dm[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    if (m == 2 && cal_is_leap(y)) return 29;
+    return (m >= 1 && m <= 12) ? dm[m - 1] : 30;
+}
+/* Sakamoto's algorithm: 0 = Sunday .. 6 = Saturday */
+static int cal_day_of_week(int d, int m, int y) {
+    static const int t[12] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+    if (m < 3) y -= 1;
+    return (y + y/4 - y/100 + y/400 + t[m - 1] + d) % 7;
+}
 static const char* menu_items[] = {
     "Paint",
     "Notepad",
@@ -1145,6 +1387,9 @@ static const char* menu_items[] = {
     "Terminal",
     "My Computer",
     "Control Panel",
+    "Media Player",
+    "DOOM",
+    "Recycle Bin",
     "Setup",
     "About BrickOS",
     "Run... (B+R)",
@@ -1153,7 +1398,7 @@ static const char* menu_items[] = {
     "Restart",
     "Shut Down"
 };
-#define MENU_N 14
+#define MENU_N 17
 #define MENU_IH 18
 
 void draw_taskbar(void) {
@@ -1169,11 +1414,37 @@ void draw_taskbar(void) {
     char rtc_time[10];
     get_rtc_time(rtc_time);
     int ul = gui_str_width(rtc_time);
-    int tray_w = ul + 16;
-    gui_rect(fw - tray_w - 4, ty + 3, tray_w, TASKBAR_H - 6, 0xC0C0C0);
-    gui_hline(fw - tray_w - 4, ty + 3, tray_w, 0x808080); gui_vline(fw - tray_w - 4, ty + 3, TASKBAR_H - 6, 0x808080);
-    gui_hline(fw - tray_w - 4, ty + TASKBAR_H - 4, tray_w, 0xFFFFFF); gui_vline(fw - 5, ty + 3, TASKBAR_H - 6, 0xFFFFFF);
-    gui_print(rtc_time, fw - tray_w + 4, ty + 5, 0x000000);
+    int tray_w = ul + 36;
+    int tray_x = fw - tray_w - 4;
+    gui_rect(tray_x, ty + 3, tray_w, TASKBAR_H - 6, 0xC0C0C0);
+    gui_hline(tray_x, ty + 3, tray_w, 0x808080); gui_vline(tray_x, ty + 3, TASKBAR_H - 6, 0x808080);
+    gui_hline(tray_x, ty + TASKBAR_H - 4, tray_w, 0xFFFFFF); gui_vline(fw - 5, ty + 3, TASKBAR_H - 6, 0xFFFFFF);
+
+    /* Speaker icon in tray (16x16 area at tray_x + 4) */
+    {
+        int sx = tray_x + 5, sy = ty + 5;
+        /* Speaker body + cone */
+        gui_rect(sx + 1, sy + 5, 3, 6, 0x202020);
+        gui_vline(sx + 4, sy + 4, 8, 0x202020);
+        gui_vline(sx + 5, sy + 3, 10, 0x202020);
+        gui_vline(sx + 6, sy + 2, 12, 0x202020);
+        gui_vline(sx + 7, sy + 2, 12, 0x404040);
+        if (!sound_is_available() || sound_is_muted()) {
+            /* Red slash across speaker (no audio / muted) */
+            for (int k = 0; k < 14; k++) {
+                gui_pixel(sx + k, sy + 1 + k, 0xCC0000);
+                gui_pixel(sx + k + 1, sy + 1 + k, 0xCC0000);
+            }
+        } else {
+            /* Blue sound waves */
+            gui_vline(sx + 9, sy + 5, 6, 0x0040C0);
+            gui_pixel(sx + 11, sy + 4, 0x0040C0);
+            gui_vline(sx + 12, sy + 5, 6, 0x0040C0);
+            gui_pixel(sx + 11, sy + 11, 0x0040C0);
+        }
+    }
+
+    gui_print(rtc_time, tray_x + 24, ty + 5, 0x000000);
 
     int bx = 74, btn_w = 115;
     for (int i = 0; i < nwins; i++) {
@@ -1202,6 +1473,17 @@ void draw_taskbar(void) {
         bx += btn_w;
     }
 
+    if (doom_is_running() && bx + btn_w <= fw - tray_w - 10) {
+        gui_rect(bx, ty + 3, btn_w - 4, TASKBAR_H - 6, 0xC0C0C0);
+        gui_hline(bx, ty + 3, btn_w - 4, 0xFFFFFF); gui_vline(bx, ty + 3, TASKBAR_H - 6, 0xFFFFFF);
+        gui_hline(bx, ty + TASKBAR_H - 4, btn_w - 4, 0x808080); gui_vline(bx + btn_w - 5, ty + 3, TASKBAR_H - 6, 0x808080);
+        int tw = gui_str_width("DOOM");
+        int tx_pos = bx + (btn_w - 4 - tw) / 2;
+        int ty_pos = ty + 3 + (TASKBAR_H - 6 - ((font_loaded && sys_font) ? sys_font->height : 16)) / 2;
+        gui_print("DOOM", tx_pos, ty_pos, 0x800000);
+        bx += btn_w;
+    }
+
     if (start_menu) {
         int mh = MENU_N * MENU_IH + 6, mw = 146, mmx = 2, mmy = ty - mh;
         gui_rect(mmx, mmy, mw, mh, 0xC0C0C0);
@@ -1223,14 +1505,187 @@ void draw_taskbar(void) {
             }
         }
     }
+
+    if (vol_popup_open) {
+        int vw = 68, vh = 152;
+        int vx = fw - vw - 6;
+        int vy = ty - vh - 2;
+        gui_rect(vx, vy, vw, vh, 0xC0C0C0);
+        gui_hline(vx, vy, vw, 0xFFFFFF); gui_vline(vx, vy, vh, 0xFFFFFF);
+        gui_hline(vx, vy + vh - 1, vw, 0x404040); gui_vline(vx + vw - 1, vy, vh, 0x404040);
+
+        int vol = sound_get_volume();
+        char vbuf[8];
+        itoa(vbuf, (u32)vol);
+        my_strcat(vbuf, "%");
+        int tw = gui_str_width(vbuf);
+        gui_print(vbuf, vx + (vw - tw) / 2, vy + 6, 0x000000);
+
+        /* Vertical slider track: y = vy+26 .. vy+114 (height 88) */
+        int tx = vx + vw / 2 - 2, ty0 = vy + 26, th = 88;
+        gui_rect(tx, ty0, 4, th, 0x808080);
+        gui_hline(tx, ty0, 4, 0x404040); gui_vline(tx, ty0, th, 0x404040);
+        gui_hline(tx, ty0 + th - 1, 4, 0xFFFFFF); gui_vline(tx + 3, ty0, th, 0xFFFFFF);
+
+        /* Filled blue level */
+        int fill_h = (vol * th) / 100;
+        if (fill_h > 0 && !sound_is_muted()) {
+            gui_rect(tx + 1, ty0 + th - fill_h, 2, fill_h, 0x0000A0);
+        }
+
+        /* Slider thumb */
+        int thumb_y = ty0 + th - fill_h - 4;
+        if (thumb_y < ty0 - 2) thumb_y = ty0 - 2;
+        if (thumb_y > ty0 + th - 6) thumb_y = ty0 + th - 6;
+        gui_rect(vx + 20, thumb_y, 28, 8, 0xD4D0C8);
+        gui_hline(vx + 20, thumb_y, 28, 0xFFFFFF); gui_vline(vx + 20, thumb_y, 8, 0xFFFFFF);
+        gui_hline(vx + 20, thumb_y + 7, 28, 0x404040); gui_vline(vx + 47, thumb_y, 8, 0x404040);
+
+        /* Mute / Unmute button */
+        gui_btn(vx + 8, vy + 122, vw - 16, 22, sound_is_muted() ? "Unmute" : "Mute", 0);
+    }
+
+    if (cal_popup_open) {
+        int cur_d = 1, cur_m = 1, cur_y = 2026;
+        get_rtc_date(&cur_d, &cur_m, &cur_y);
+        if (cal_view_month < 1 || cal_view_month > 12) {
+            cal_view_month = cur_m;
+            cal_view_year = cur_y;
+        }
+
+        int cw = 268, ch = 210;
+        int cx = fw - cw - 6;
+        int cy = ty - ch - 2;
+        gui_rect(cx, cy, cw, ch, 0xFFFFFF);
+        gui_hline(cx, cy, cw, 0x808080); gui_vline(cx, cy, ch, 0x808080);
+        gui_hline(cx, cy + ch - 1, cw, 0x404040); gui_vline(cx + cw - 1, cy, ch, 0x404040);
+
+        /* Blue header with full date & live clock */
+        gui_rect(cx + 1, cy + 1, cw - 2, 42, 0x1A5296);
+        static const char* dnames[7] = {"Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"};
+        static const char* mnames[12] = {"January","February","March","April","May","June","July","August","September","October","November","December"};
+        int dow_today = cal_day_of_week(cur_d, cur_m, cur_y);
+        char hdr[48], dbuf[8], ybuf[8];
+        my_strcpy(hdr, dnames[dow_today]);
+        my_strcat(hdr, ", ");
+        itoa(dbuf, (u32)cur_d);
+        my_strcat(hdr, dbuf);
+        my_strcat(hdr, " ");
+        my_strcat(hdr, mnames[cur_m - 1]);
+        my_strcat(hdr, " ");
+        itoa(ybuf, (u32)cur_y);
+        my_strcat(hdr, ybuf);
+        gui_print(hdr, cx + 10, cy + 6, 0xFFFFFF);
+        int rtw = gui_str_width(rtc_time);
+        gui_print(rtc_time, cx + cw - rtw - 10, cy + 24, 0xFFFFFF);
+
+        /* Month navigation bar */
+        gui_rect(cx + 1, cy + 43, cw - 2, 24, 0xE8F0FA);
+        gui_print("<", cx + 12, cy + 47, 0x000000);
+        gui_print(">", cx + cw - 20, cy + 47, 0x000000);
+        char my_str[32];
+        my_strcpy(my_str, mnames[cal_view_month - 1]);
+        my_strcat(my_str, " ");
+        itoa(ybuf, (u32)cal_view_year);
+        my_strcat(my_str, ybuf);
+        int myw = gui_str_width(my_str);
+        gui_print(my_str, cx + (cw - myw) / 2, cy + 47, 0x000000);
+
+        /* Day-of-week headers */
+        static const char* wdays[7] = {"Su","Mo","Tu","We","Th","Fr","Sa"};
+        int gx = cx + 14, gy = cy + 72, col_w = 34, row_h = 20;
+        for (int c = 0; c < 7; c++) {
+            gui_print(wdays[c], gx + c * col_w + 4, gy, 0x707070);
+        }
+
+        /* Calendar days grid (clean numbers, no extra suffixes) */
+        int first_dow = cal_day_of_week(1, cal_view_month, cal_view_year);
+        int dim = cal_days_in_month(cal_view_month, cal_view_year);
+        for (int d = 1; d <= dim; d++) {
+            int cell = first_dow + (d - 1);
+            int r = cell / 7;
+            int c = cell % 7;
+            int dx = gx + c * col_w;
+            int dy = gy + 20 + r * row_h;
+            int is_today = (d == cur_d && cal_view_month == cur_m && cal_view_year == cur_y);
+            if (is_today) {
+                gui_rect(dx, dy - 1, col_w - 4, row_h - 2, 0x1A5296);
+            }
+            itoa(dbuf, (u32)d);
+            gui_print(dbuf, dx + 4, dy, is_today ? 0xFFFFFF : 0x000000);
+        }
+    }
+}
+
+static int emoji_picker_open = 0;
+static int emoji_picker_x = 240, emoji_picker_y = 180;
+#define EMOJI_COLS 6
+#define EMOJI_CELL 32
+#define EMOJI_PW (EMOJI_COLS * EMOJI_CELL + 12)
+#define EMOJI_PH (20 + 4 * EMOJI_CELL + 24)
+
+static void draw_emoji_picker(void) {
+    if (!emoji_picker_open) return;
+    int px = emoji_picker_x, py = emoji_picker_y;
+    if (px + EMOJI_PW > fw) px = fw - EMOJI_PW - 4;
+    if (py + EMOJI_PH > fh - TASKBAR_H) py = fh - TASKBAR_H - EMOJI_PH - 4;
+    if (px < 4) px = 4;
+    if (py < 4) py = 4;
+    emoji_picker_x = px; emoji_picker_y = py;
+
+    gui_rect(px, py, EMOJI_PW, EMOJI_PH, 0xC0C0C0);
+    gui_hline(px, py, EMOJI_PW, 0xFFFFFF); gui_vline(px, py, EMOJI_PH, 0xFFFFFF);
+    gui_hline(px, py + EMOJI_PH - 1, EMOJI_PW, 0x000000); gui_vline(px + EMOJI_PW - 1, py, EMOJI_PH, 0x000000);
+
+    /* Titlebar */
+    gui_rect(px + 2, py + 2, EMOJI_PW - 4, 18, 0x000080);
+    gui_print("Emoji (Ctrl+.)", px + 6, py + 4, 0xFFFFFF);
+    gui_btn(px + EMOJI_PW - 18, py + 4, 14, 14, "X", 0);
+
+    /* Grid */
+    int gx0 = px + 6, gy0 = py + 22;
+    gui_rect(gx0 - 1, gy0 - 1, EMOJI_COLS * EMOJI_CELL + 2, 4 * EMOJI_CELL + 2, 0xFFFFFF);
+    int cnt = gui_emoji_count();
+    int hov = -1;
+    for (int i = 0; i < cnt; i++) {
+        int col = i % EMOJI_COLS;
+        int row = i / EMOJI_COLS;
+        int cx = gx0 + col * EMOJI_CELL;
+        int cy = gy0 + row * EMOJI_CELL;
+        if (mouse_x >= cx && mouse_x < cx + EMOJI_CELL && mouse_y >= cy && mouse_y < cy + EMOJI_CELL) {
+            hov = i;
+            gui_rect(cx, cy, EMOJI_CELL, EMOJI_CELL, 0xCCE8FF);
+        }
+        gui_draw_emoji24(i, cx + 4, cy + 4);
+    }
+
+    /* Footer with hovered emoji name */
+    gui_rect(px + 4, py + EMOJI_PH - 20, EMOJI_PW - 8, 16, 0xD4D0C8);
+    if (hov >= 0) {
+        gui_print_clipped(gui_emoji_name(hov), px + 8, py + EMOJI_PH - 19, 0x000000, px + EMOJI_PW - 8);
+    } else {
+        gui_print("Click an emoji to insert", px + 8, py + EMOJI_PH - 19, 0x505050);
+    }
 }
 
 void dispatch_key(char c) {
-    serial_print("[WM] dispatch_key: '");
-    if (c == '\n') serial_print("\\n");
-    else if (c == '\r') serial_print("\\r");
-    else serial_putc(c);
-    serial_print("'\n");
+    if (c == KEY_EMOJI_PICKER) {
+        emoji_picker_open = !emoji_picker_open;
+        if (emoji_picker_open) {
+            if (nwins > 0 && wins[nwins - 1].visible && !wins[nwins - 1].minimized) {
+                emoji_picker_x = wins[nwins - 1].x + 20;
+                emoji_picker_y = wins[nwins - 1].y + 40;
+            } else {
+                emoji_picker_x = (fw - EMOJI_PW) / 2;
+                emoji_picker_y = (fh - EMOJI_PH) / 2;
+            }
+        }
+        return;
+    }
+    if (emoji_picker_open && c == 27) {
+        emoji_picker_open = 0;
+        return;
+    }
 
     /* Global shortcuts B+R (Run), B+T (Task Manager), B+C (Control Panel)
        Only active when no text input window is focused */
@@ -1271,7 +1726,7 @@ void dispatch_key(char c) {
             desk_renaming = -1;
         } else if (c == '\b') {
             if (desk_ren_len > 0) desk_ren_buf[--desk_ren_len] = 0;
-        } else if (c >= 32 && c <= 126) {
+        } else if (is_brick_printable((u8)c)) {
             int max_l = (desk_icons[desk_renaming].kind == DESK_SHORTCUT && !desk_icons[desk_renaming].target[0]) ? 20 : 42;
             if (desk_ren_len < max_l) {
                 desk_ren_buf[desk_ren_len++] = c;
@@ -1327,7 +1782,9 @@ static u8   clip_data[65536];
 static u32  clip_size = 0;
 
 void file_delete(const char* nm) {
-    fat_delete_in(expl_dir_clust, nm);
+    if (recycle_move_to_bin(expl_dir_clust, nm) != 0) {
+        fat_delete_in(expl_dir_clust, nm);
+    }
 }
 
 void clipboard_copy_file(const char* nm, int is_cut) {
@@ -1393,7 +1850,7 @@ static void draw_oobe(void) {
     gui_reset_clip();
     gui_rect(0, 0, fw, fh, 0x002040);
     gui_rect(0, 0, fw, 42, 0x001428);
-    gui_print("BrickOS 2.0 - Initial Computer Setup (OOBE)", 20, 14, 0x00E0FF);
+    gui_print("BrickOS 3.0 - Initial Computer Setup (OOBE)", 20, 14, 0x00E0FF);
 
     int w = 460, h = 340;
     int x = (fw - w) / 2, y = (fh - h) / 2;
@@ -1402,7 +1859,7 @@ static void draw_oobe(void) {
     gui_hline(x, y + h - 1, w, 0x000000); gui_vline(x + w - 1, y, h, 0x000000);
 
     draw_brickos_emblem(x + 16, y + 16);
-    gui_print("Welcome to BrickOS 2.0!", x + 80, y + 16, 0x000080);
+    gui_print("Welcome to BrickOS 3.0!", x + 80, y + 16, 0x000080);
     gui_print("Configure your user profile before continuing:", x + 80, y + 32, 0x000000);
 
     gui_hline(x + 16, y + 64, w - 32, 0x808080);
@@ -1510,7 +1967,7 @@ static void handle_oobe_input(char kc) {
 
         if (kc == '\b') {
             if (len > 0) target[len - 1] = 0;
-        } else if (kc >= 32 && kc <= 126 && len < max_len) {
+        } else if (is_brick_printable((u8)kc) && len < max_len) {
             target[len]     = kc;
             target[len + 1] = 0;
         }
@@ -1597,8 +2054,8 @@ static void handle_login_input(char kc) {
                        if (login_pwd_buf[_i] != password[_i]) { match = 0; break; } } \
         } \
         if (match) { user_logged_in = 1; login_failed = 0; login_pwd_len = 0; \
-                     my_memset(login_pwd_buf, 0, 32); open_app(APP_WELCOME); return; } \
-        else        { login_failed = 1; login_pwd_len = 0; my_memset(login_pwd_buf, 0, 32); } \
+                     my_memset(login_pwd_buf, 0, 32); snd_queue(SOUND_STARTUP); open_app(APP_WELCOME); return; } \
+        else        { login_failed = 1; login_pwd_len = 0; my_memset(login_pwd_buf, 0, 32); snd_queue(SOUND_ERROR); } \
     } while(0)
 
     if (click) {
@@ -1611,12 +2068,12 @@ static void handle_login_input(char kc) {
         }
         /* Restart */
         if (mouse_x >= x + 16 && mouse_x < x + 101 && mouse_y >= y + 188 && mouse_y < y + 212) {
-            outb(0x64, 0xFE);
+            initiate_graceful_restart();
             return;
         }
         /* Shut Down */
         if (mouse_x >= x + 116 && mouse_x < x + 211 && mouse_y >= y + 188 && mouse_y < y + 212) {
-            system_shutdown();
+            initiate_graceful_shutdown();
             return;
         }
     }
@@ -1628,7 +2085,7 @@ static void handle_login_input(char kc) {
         }
         if (kc == '\b') {
             if (login_pwd_len > 0) login_pwd_len--;
-        } else if (kc >= 32 && kc <= 126 && login_pwd_len < 31) {
+        } else if (is_brick_printable((u8)kc) && login_pwd_len < 31) {
             login_pwd_buf[login_pwd_len++] = kc;
         }
     }
@@ -1660,6 +2117,9 @@ void run_gui(void) {
             else if (saved_resolution == 3) { tw = 640;  th = 480; }
             if (tw != fw || th != fh)
                 drv_display_set_resolution(tw, th);
+        }
+        if (wallpaper_name[0]) {
+            set_desktop_wallpaper(wallpaper_name, (int)wallpaper_dir);
         }
         /* Live CD: skip OOBE and login — boot straight to desktop */
         if (iso_boot_mode) {
@@ -1704,9 +2164,23 @@ void run_gui(void) {
         if (kc) dispatch_key(kc);
 
         res_confirm_tick();
-        gui_rect(0, 0, fw, fh - TASKBAR_H, desktop_color);
-        for (int gx = 0; gx < fw; gx += 32) {
-            gui_vline(gx, 0, fh - TASKBAR_H, ((desktop_color & 0xFEFEFE) >> 1) | (desktop_color & 0x010101));
+        if (wallpaper_loaded && wp_buf && wp_w > 0 && wp_h > 0) {
+            int desk_h = fh - TASKBAR_H;
+            if (wp_w == fw && wp_h == desk_h && fbpp == 32 && fpitch == fw * 4) {
+                u32* dst32 = (u32*)backbuf;
+                int count = fw * desk_h;
+                for (int pi = 0; pi < count; pi++) dst32[pi] = wp_buf[pi];
+            } else {
+                for (int y = 0; y < desk_h; y++) {
+                    int sy = (y * wp_h) / desk_h;
+                    u32* row = wp_buf + sy * wp_w;
+                    for (int x = 0; x < fw; x++) {
+                        gui_pixel(x, y, row[(x * wp_w) / fw]);
+                    }
+                }
+            }
+        } else {
+            gui_rect(0, 0, fw, fh - TASKBAR_H, desktop_color);
         }
 
         draw_desk_icons();
@@ -1736,8 +2210,17 @@ void run_gui(void) {
                 case APP_SETUP:     draw_setup(w); break;
                 case APP_SETUP_WARN: draw_setup_warn(w); break;
                 case APP_RES_CONFIRM: draw_res_confirm(w); break;
+                case APP_MEDIAPLAYER: draw_mediaplayer(w, mouse_x, mouse_y, mouse_btn); break;
+                case APP_RECYCLEBIN:  draw_recyclebin(w); break;
+                case APP_IMGOPEN:     draw_imgopen(w); break;
             }
             gui_reset_clip();
+            if (!w->maximized) {
+                int rx = w->x + w->w - 11, ry = w->y + w->h - 11;
+                gui_hline(rx + 6, ry + 8, 3, 0x808080);
+                gui_hline(rx + 3, ry + 6, 6, 0x808080);
+                gui_hline(rx + 0, ry + 4, 9, 0x808080);
+            }
 
             if (w->app_state == 99) {
                 int wdx = w->x + w->w / 2 - 125, wdy = w->y + w->h / 2 - 47;
@@ -1791,6 +2274,8 @@ void run_gui(void) {
                 }
             }
         }
+
+        draw_emoji_picker();
 
         if (expl_drag_active && expl_drag_name[0]) {
             int gx = mouse_x + 12, gy = mouse_y + 12;
@@ -1923,17 +2408,18 @@ void run_gui(void) {
                                         my_strcpy(ctx_items[6], "Send to Desktop");
                                         my_strcpy(ctx_items[7], "Properties");
                                     } else if (is_bmp2) {
-                                        ctx_item_count = 10;
+                                        ctx_item_count = 11;
                                         my_strcpy(ctx_items[0], "Open in Viewer");
-                                        my_strcpy(ctx_items[1], "Open in Notepad");
-                                        my_strcpy(ctx_items[2], "Copy");
-                                        my_strcpy(ctx_items[3], "Cut");
-                                        my_strcpy(ctx_items[4], "Move");
-                                        my_strcpy(ctx_items[5], "Paste");
-                                        my_strcpy(ctx_items[6], "Rename");
-                                        my_strcpy(ctx_items[7], "Delete");
-                                        my_strcpy(ctx_items[8], "Send to Desktop");
-                                        my_strcpy(ctx_items[9], "Properties");
+                                        my_strcpy(ctx_items[1], "Set as Wallpaper");
+                                        my_strcpy(ctx_items[2], "Open in Notepad");
+                                        my_strcpy(ctx_items[3], "Copy");
+                                        my_strcpy(ctx_items[4], "Cut");
+                                        my_strcpy(ctx_items[5], "Move");
+                                        my_strcpy(ctx_items[6], "Paste");
+                                        my_strcpy(ctx_items[7], "Rename");
+                                        my_strcpy(ctx_items[8], "Delete");
+                                        my_strcpy(ctx_items[9], "Send to Desktop");
+                                        my_strcpy(ctx_items[10], "Properties");
                                     } else {
                                         ctx_item_count = 9;
                                         my_strcpy(ctx_items[0], "Open in Notepad");
@@ -1991,10 +2477,14 @@ void run_gui(void) {
                         ctx_type = CTX_ICON; ctx_target = i; ctx_x = mx; ctx_y = my;
                         my_strcpy(ctx_items[0], "Open");
                         if (!d->locked) {
-                            ctx_item_count = 4;
-                            my_strcpy(ctx_items[1], "Rename");
-                            my_strcpy(ctx_items[2], "Delete");
-                            my_strcpy(ctx_items[3], "Properties");
+                            int idx_c = 1;
+                            if (d->kind == DESK_FILE && is_ext_ci(d->target, "BMP")) {
+                                my_strcpy(ctx_items[idx_c++], "Set as Wallpaper");
+                            }
+                            my_strcpy(ctx_items[idx_c++], "Rename");
+                            my_strcpy(ctx_items[idx_c++], "Delete");
+                            my_strcpy(ctx_items[idx_c++], "Properties");
+                            ctx_item_count = idx_c;
                         } else {
                             ctx_item_count = 2;
                             my_strcpy(ctx_items[1], "Properties");
@@ -2015,6 +2505,27 @@ void run_gui(void) {
                 ctx_open = 1;
             }
             goto input_done;
+        }
+
+        if (emoji_picker_open && left_click) {
+            int px = emoji_picker_x, py = emoji_picker_y;
+            if (mx >= px && mx < px + EMOJI_PW && my >= py && my < py + EMOJI_PH) {
+                if (mx >= px + EMOJI_PW - 18 && mx < px + EMOJI_PW - 4 && my >= py + 4 && my < py + 18) {
+                    emoji_picker_open = 0;
+                    goto input_done;
+                }
+                int gx0 = px + 6, gy0 = py + 22;
+                if (mx >= gx0 && mx < gx0 + EMOJI_COLS * EMOJI_CELL && my >= gy0 && my < gy0 + 4 * EMOJI_CELL) {
+                    int col = (mx - gx0) / EMOJI_CELL;
+                    int row = (my - gy0) / EMOJI_CELL;
+                    int idx = row * EMOJI_COLS + col;
+                    if (idx >= 0 && idx < gui_emoji_count()) {
+                        dispatch_key((char)(EMOJI_BASE_CHAR + idx));
+                    }
+                }
+                goto input_done;
+            }
+            emoji_picker_open = 0;
         }
 
         if (ow_open && left_click) {
@@ -2062,6 +2573,11 @@ void run_gui(void) {
                     } else if (ctx_type == CTX_ICON) {
                         const char* sel = ctx_items[item];
                         if (my_strcmp(sel, "Open") == 0) { desktop_open_icon(ctx_target); }
+                        else if (my_strcmp(sel, "Set as Wallpaper") == 0) {
+                            if (ctx_target >= 0 && ctx_target < num_desk_icons) {
+                                set_desktop_wallpaper(desk_icons[ctx_target].target, desk_icons[ctx_target].dir_clust);
+                            }
+                        }
                         else if (my_strcmp(sel, "Rename") == 0) { desktop_start_rename(ctx_target); }
                         else if (my_strcmp(sel, "Delete") == 0) { desktop_delete_icon(ctx_target); }
                         else if (my_strcmp(sel, "Properties") == 0) { open_app(APP_CTRLPANEL); ctrlpanel_tab = 0; }
@@ -2079,6 +2595,9 @@ void run_gui(void) {
                         else if (my_strcmp(sel, "Open in Viewer") == 0) {
                             if (expl_drive > 0) explorer_open_cd_entry(ctx_file_idx);
                             else open_bmp_viewer(ctx_file);
+                        }
+                        else if (my_strcmp(sel, "Set as Wallpaper") == 0) {
+                            if (expl_drive == 0) set_desktop_wallpaper(ctx_file, expl_dir_clust);
                         }
                         else if (my_strcmp(sel, "Open in Notepad") == 0) {
                             if (expl_drive > 0) explorer_open_cd_entry(ctx_file_idx);
@@ -2205,6 +2724,47 @@ void run_gui(void) {
             if (desk_renaming >= 0) desktop_commit_rename();
             int ty = fh - TASKBAR_H;
 
+            if (vol_popup_open) {
+                int vw = 68, vh = 152;
+                int vx = fw - vw - 6;
+                int vy = ty - vh - 2;
+                if (mx >= vx && mx < vx + vw && my >= vy && my < vy + vh) {
+                    /* Mute button */
+                    if (mx >= vx + 8 && mx < vx + vw - 8 && my >= vy + 122 && my < vy + 144) {
+                        if (sound_is_available()) sound_set_muted(!sound_is_muted());
+                    } else if (my >= vy + 22 && my <= vy + 118) {
+                        int ty0 = vy + 26, th = 88;
+                        int pct = ((ty0 + th - my) * 100) / th;
+                        if (pct < 0) pct = 0;
+                        if (pct > 100) pct = 100;
+                        sound_set_volume(pct);
+                        if (pct > 0 && sound_is_available()) sound_set_muted(0);
+                        snd_queue(SOUND_CLICK);
+                    }
+                    goto input_done;
+                }
+                vol_popup_open = 0;
+            }
+
+            if (cal_popup_open) {
+                int cw = 268, ch = 210;
+                int cx = fw - cw - 6;
+                int cy = ty - ch - 2;
+                if (mx >= cx && mx < cx + cw && my >= cy && my < cy + ch) {
+                    if (my >= cy + 43 && my < cy + 67) {
+                        if (mx < cx + 32) {
+                            cal_view_month--;
+                            if (cal_view_month < 1) { cal_view_month = 12; cal_view_year--; }
+                        } else if (mx >= cx + cw - 32) {
+                            cal_view_month++;
+                            if (cal_view_month > 12) { cal_view_month = 1; cal_view_year++; }
+                        }
+                    }
+                    goto input_done;
+                }
+                cal_popup_open = 0;
+            }
+
             if (start_menu) {
                 int mh = MENU_N * MENU_IH + 6, mw = 146, mmx = 2, mmy = ty - mh;
                 if (mx >= mmx && mx < mmx + mw && my >= mmy && my < ty) {
@@ -2219,12 +2779,15 @@ void run_gui(void) {
                             case 4: open_app(APP_TERMINAL); break;
                             case 5: open_app(APP_EXPLORER); break;
                             case 6: open_app(APP_CTRLPANEL); break;
-                            case 7: open_app(APP_SETUP); break;
-                            case 8: open_app(APP_BRICKVER); break;
-                            case 9: open_app(APP_RUN); break;
-                            case 11: user_logged_in = 0; break; /* Wyloguj */
-                            case 12: outb(0x64, 0xFE); break;
-                            case 13: system_shutdown(); break;
+                            case 7: open_app(APP_MEDIAPLAYER); break;
+                            case 8: open_app(APP_DOOM); break;
+                            case 9: open_app(APP_RECYCLEBIN); break;
+                            case 10: open_app(APP_SETUP); break;
+                            case 11: open_app(APP_BRICKVER); break;
+                            case 12: open_app(APP_RUN); break;
+                            case 14: snd_queue(SOUND_LOGOUT); user_logged_in = 0; break; /* Wyloguj */
+                            case 15: initiate_graceful_restart(); break;
+                            case 16: initiate_graceful_shutdown(); break;
                         }
                     }
                 } else {
@@ -2236,6 +2799,27 @@ void run_gui(void) {
             if (mx >= 2 && mx < 70 && my > ty + 2) {
                 start_menu = !start_menu;
                 goto input_done;
+            }
+
+            /* Tray volume icon click -> toggle volume popup; clock click -> toggle calendar popup */
+            {
+                char rtc_tmp[10];
+                get_rtc_time(rtc_tmp);
+                int tray_w = gui_str_width(rtc_tmp) + 36;
+                int tray_x = fw - tray_w - 4;
+                if (mx >= tray_x && mx < tray_x + 22 && my > ty + 2) {
+                    vol_popup_open = !vol_popup_open;
+                    cal_popup_open = 0;
+                    start_menu = 0;
+                    goto input_done;
+                }
+                if (mx >= tray_x + 22 && mx < fw - 4 && my > ty + 2) {
+                    cal_popup_open = !cal_popup_open;
+                    if (cal_popup_open) get_rtc_date(0, &cal_view_month, &cal_view_year);
+                    vol_popup_open = 0;
+                    start_menu = 0;
+                    goto input_done;
+                }
             }
 
             {
@@ -2254,6 +2838,12 @@ void run_gui(void) {
                         goto input_done;
                     }
                     bx += btn_w;
+                }
+                if (doom_is_running() && bx + btn_w <= fw - 100) {
+                    if (mx >= bx && mx < bx + btn_w - 4 && my > ty + 3) {
+                        open_app(APP_DOOM);
+                        goto input_done;
+                    }
                 }
             }
 
@@ -2322,6 +2912,7 @@ void run_gui(void) {
                     int dirty_warn = (is_note && note_dirty) || (is_paint && paint_dirty);
                     if (dirty_warn && w->app_state != 99) {
                         w->app_state = 99;
+                        snd_queue(SOUND_WARNING);
                         break;
                     }
                     win_close(i);
@@ -2369,6 +2960,15 @@ void run_gui(void) {
                     if (w->app_id == APP_NOTEPAD) note_active = 0;
                     if (w->app_id == APP_TERMINAL) term_active = 0;
                     if (w->app_id == APP_CALC) calc_active = 0;
+                    break;
+                }
+
+                if (!w->maximized && mx >= w->x + w->w - 16 && mx < w->x + w->w &&
+                    my >= w->y + w->h - 16 && my < w->y + w->h) {
+                    resize_ox = (w->x + w->w) - mx;
+                    resize_oy = (w->y + w->h) - my;
+                    win_raise(i);
+                    resize_win = nwins - 1;
                     break;
                 }
 
@@ -2448,6 +3048,15 @@ void run_gui(void) {
                     res_confirm_click(wt, mx, my);
                 } else if (wt->app_id == APP_TASKMGR) {
                     taskmgr_click(wt, mx, my);
+                } else if (wt->app_id == APP_BMPVIEW) {
+                    bmpview_click(wt, mx, my);
+                    taskmgr_click(wt, mx, my);
+                } else if (wt->app_id == APP_MEDIAPLAYER) {
+                    mediaplayer_click(wt, mx, my);
+                } else if (wt->app_id == APP_RECYCLEBIN) {
+                    recyclebin_click(wt, mx, my);
+                } else if (wt->app_id == APP_IMGOPEN) {
+                    imgopen_click(wt, mx, my);
                 }
                 break;
             }
@@ -2634,10 +3243,10 @@ void run_gui(void) {
         if (resize_win >= 0 && resize_win < nwins && (mouse_btn & 1)) {
             int nw = (mouse_x - wins[resize_win].x) + resize_ox;
             int nh = (mouse_y - wins[resize_win].y) + resize_oy;
-            if (nw < 220) nw = 220;
-            if (nh < 140) nh = 140;
+            if (nw < 160) nw = 160;
+            if (nh < 100) nh = 100;
             if (wins[resize_win].x + nw > fw) nw = fw - wins[resize_win].x;
-            if (wins[resize_win].y + nh > fh - TASKBAR_H) nh = (fh - TASKBAR_H) - wins[resize_win].y;
+            if (wins[resize_win].y + nh > fh) nh = fh - wins[resize_win].y;
             wins[resize_win].w = nw;
             wins[resize_win].h = nh;
         }
@@ -2649,7 +3258,7 @@ void run_gui(void) {
                 if (wins[drag_win].x < 0) wins[drag_win].x = 0;
                 if (wins[drag_win].y < 0) wins[drag_win].y = 0;
                 if (wins[drag_win].x + wins[drag_win].w > fw) wins[drag_win].x = fw - wins[drag_win].w;
-                if (wins[drag_win].y + wins[drag_win].h > fh - TASKBAR_H) wins[drag_win].y = fh - TASKBAR_H - wins[drag_win].h;
+                if (wins[drag_win].y > fh - 24) wins[drag_win].y = fh - 24;
             }
         }
 
@@ -2717,6 +3326,10 @@ void run_gui(void) {
                         cursor_is_link = res_confirm_is_hover_link(wt, lmx, lmy);
                     } else if (wt->app_id == APP_TASKMGR) {
                         cursor_is_link = taskmgr_is_hover_link(wt, lmx, lmy);
+                    } else if (wt->app_id == APP_RECYCLEBIN) {
+                        cursor_is_link = recyclebin_is_hover_link(wt, lmx, lmy);
+                    } else if (wt->app_id == APP_IMGOPEN) {
+                        cursor_is_link = imgopen_is_hover_link(wt, lmx, lmy);
                     }
                 }
             }
@@ -2728,9 +3341,66 @@ void run_gui(void) {
             }
         }
 
+        /* Alt+Tab Switcher logic */
+        int at_total = nwins + (doom_is_running() ? 1 : 0);
+        if (alt_tab_pending) {
+            alt_tab_pending = 0;
+            if (at_total > 0) {
+                if (!alttab_open) {
+                    alttab_open = 1;
+                    alttab_idx = (at_total > 1) ? 1 : 0;
+                } else {
+                    alttab_idx = (alttab_idx + 1) % at_total;
+                }
+            }
+        }
+        if (alttab_open && !alt_held) {
+            alttab_open = 0;
+            if (at_total > 0) {
+                int sel = alttab_idx % at_total;
+                if (doom_is_running() && sel == nwins) {
+                    open_app(APP_DOOM);
+                } else if (sel >= 0 && sel < nwins) {
+                    int target_idx = nwins - 1 - sel;
+                    wins[target_idx].minimized = 0;
+                    wins[target_idx].visible = 1;
+                    win_raise(target_idx);
+                }
+            }
+        }
+        if (alttab_open && at_total > 0) {
+            int item_w = 110, item_h = 44;
+            int pw = at_total * item_w + 20;
+            if (pw > fw - 40) pw = fw - 40;
+            int ph = item_h + 34;
+            int px = (fw - pw) / 2, py = (fh - ph) / 2;
+            gui_rect(px, py, pw, ph, 0xC0C0C0);
+            gui_hline(px, py, pw, 0xFFFFFF); gui_vline(px, py, ph, 0xFFFFFF);
+            gui_hline(px, py + ph - 1, pw, 0x404040); gui_vline(px + pw - 1, py, ph, 0x404040);
+            gui_print("Switch Task (Alt+Tab):", px + 10, py + 6, 0x000080);
+
+            for (int k = 0; k < at_total; k++) {
+                int ix = px + 10 + k * item_w;
+                int iy = py + 24;
+                if (ix + item_w > px + pw - 6) break;
+                int sel = (k == (alttab_idx % at_total));
+                gui_rect(ix, iy, item_w - 6, item_h, sel ? 0x000080 : 0xD4D0C8);
+                const char* ttl = (doom_is_running() && k == nwins) ? "DOOM" : wins[nwins - 1 - k].title;
+                gui_print_clipped(ttl, ix + 6, iy + 14, sel ? 0xFFFFFF : 0x000000, ix + item_w - 10);
+            }
+        }
+
         draw_cursor(mouse_x, mouse_y);
         gui_flip();
         last_btn = mouse_btn;
+        drv_sound_tick();
+        mediaplayer_tick();
+        /* Play deferred sound AFTER flip so the UI is already visible */
+        if (pending_sound >= 0) {
+            int s = pending_sound;
+            pending_sound = -1;
+            sound_play(s);
+        }
         __asm__ volatile("hlt");
     }
 }
