@@ -53,6 +53,20 @@ extern u8*  install_ramdisk_data;
 extern u32  install_ramdisk_size;
 extern int  iso_boot_mode;
 
+/* DOOM IWAD Multiboot module & fullscreen input hook */
+extern u8*  doom_wad_data;
+extern u32  doom_wad_size;
+extern u32  safe_mem_base;
+extern volatile int doom_fullscreen_active;
+extern volatile int alt_held;
+extern volatile int alt_tab_pending;
+void doom_push_scancode(u8 sc);
+/* Blue Screen of Death (callable on CPU exception or critical process kill) */
+void kernel_bsod(const char* stop_name, u32 stop_code, u32 eip, u32 err_code);
+void system_shutdown(void);
+void cpu_triple_fault(void);
+void get_rtc_date(int* out_day, int* out_month, int* out_year);
+
 /* Special Key Constants for keyboard dispatch */
 #define KEY_UP    0x11
 #define KEY_DOWN  0x12
@@ -60,6 +74,14 @@ extern int  iso_boot_mode;
 #define KEY_RIGHT 0x14
 #define KEY_HOME  0x15
 #define KEY_END   0x16
+#define KEY_EMOJI_PICKER 0x17
+
+#define EMOJI_BASE_CHAR  0x80
+#define EMOJI_MAX_COUNT  22
+
+static inline int is_brick_printable(u8 c) {
+    return (c >= 32 && c <= 126) || (c >= EMOJI_BASE_CHAR && c < EMOJI_BASE_CHAR + EMOJI_MAX_COUNT);
+}
 
 /* Serial debugging (COM1: 0x3F8) */
 void serial_init(void);
@@ -93,6 +115,10 @@ void serial_print_dec(u32 val);
 #define APP_SETUP     15
 #define APP_SETUP_WARN 16
 #define APP_RES_CONFIRM 17
+#define APP_MEDIAPLAYER 18
+#define APP_DOOM        19
+#define APP_RECYCLEBIN  20
+#define APP_IMGOPEN     21
 
 struct Window {
     int x, y, w, h;
@@ -106,6 +132,10 @@ extern struct Window wins[MAX_WINS];
 extern int nwins;
 extern u32 desktop_color;
 extern u32 saved_resolution;
+extern int wallpaper_loaded;
+extern char wallpaper_name[48];
+void set_desktop_wallpaper(const char* filename, int dir_clust);
+void clear_desktop_wallpaper(void);
 
 /* Persist settings to HDD config sector */
 void save_config_to_disk(void);
