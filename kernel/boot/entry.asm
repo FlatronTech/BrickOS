@@ -22,6 +22,12 @@ extern _kernel_main
 _start:
     cli
     mov esp, stack_top
+    ; Enable x87 FPU: clear EM (bit 2) and TS (bit 3), set MP (bit 1) and NE (bit 5)
+    mov ecx, cr0
+    and ecx, ~0x0C
+    or  ecx, 0x22
+    mov cr0, ecx
+    fninit
     push ebx                 ; Multiboot info structure pointer
     push eax                 ; Multiboot magic
     call _kernel_main
