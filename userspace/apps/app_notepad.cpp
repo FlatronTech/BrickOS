@@ -1,5 +1,6 @@
 #include "../../kernel/core/string.h"
 #include "../../kernel/drivers/fat.h"
+#include "../../kernel/drivers/drv_sound.h"
 #include "app_notepad.hpp"
 
 extern "C" void user_ensure_dirs(int* out_desk, int* out_docs, int* out_pics);
@@ -11,34 +12,22 @@ int note_dir_clust = 0;
 char current_note_file[48] = "NOTE.TXT";
 char text_clipboard[4096] = "";
 
-static char (*note_buf)[NOTE_COLS + 1] = (char (*)[NOTE_COLS + 1])0xE00000;
+static char (*note_buf)[NOTE_COLS + 1] = 0;
 static int  note_max_lines = 4096;
-static u8*  note_io_r = (u8*)0xF10000;
-static char* note_io_w = (char*)0xF50000;
+static u8*  note_io_r = 0;
+static char* note_io_w = 0;
 static int  note_io_max = 256 * 1024;
 static int  note_buf_ready = 0;
 
 static void note_ensure_buf(void) {
     if (note_buf_ready) return;
-    if (total_ram_mb >= 32) {
-        note_buf = (char (*)[NOTE_COLS + 1])0x1000000;
-        note_max_lines = 32768;
-        note_io_r = (u8*)0x1850000;
-        note_io_w = (char*)0x1950000;
-        note_io_max = 512 * 1024;
-    } else if (total_ram_mb >= 20) {
-        note_buf = (char (*)[NOTE_COLS + 1])0x1000000;
-        note_max_lines = 12288;
-        note_io_r = (u8*)0x1340000;
-        note_io_w = (char*)0x1380000;
-        note_io_max = 256 * 1024;
-    } else {
-        note_buf = (char (*)[NOTE_COLS + 1])0xE00000;
-        note_max_lines = 4096;
-        note_io_r = (u8*)0xF10000;
-        note_io_w = (char*)0xF50000;
-        note_io_max = 256 * 1024;
-    }
+    /* Place Notepad buffers safely at safe_mem_base + 4 MB (above backbuf, below Paint at +8 MB) */
+    note_buf = (char (*)[NOTE_COLS + 1])(safe_mem_base + 0x400000u);
+    note_max_lines = 4096;
+    note_io_r = (u8*)(safe_mem_base + 0x600000u);
+    note_io_w = (char*)(safe_mem_base + 0x680000u);
+    note_io_max = 512 * 1024;
+    note_buf[0][0] = 0;
     note_buf_ready = 1;
 }
 static int  note_num_lines = 1;
@@ -137,7 +126,7 @@ static void note_paste_clipboard(void) {
                 note_cx = 0;
                 note_dirty = 1;
             }
-        } else if (ch >= 32 && ch <= 126) {
+        } else if (is_brick_printable((u8)ch)) {
             int len = my_strlen(note_buf[note_cy]);
             if (len < NOTE_COLS && note_cx < NOTE_COLS) {
                 for (int i = len; i >= note_cx; i--) note_buf[note_cy][i + 1] = note_buf[note_cy][i];
@@ -218,7 +207,8 @@ void note_load_file(const char* filename) {
     note_ensure_buf();
     u8* temp_buf = note_io_r;
     int n = fat_read_file_in(note_dir_clust, filename, temp_buf, note_io_max - 1);
-    if (n > 0) {
+    if (n <= 0) { sound_play(SOUND_ERROR); return; }
+    {
         temp_buf[n] = 0;
         int line = 0, col = 0;
         for (int i = 0; i < n && line < note_max_lines; i++) {
@@ -326,6 +316,8 @@ void draw_notepad(struct Window* w) {
         /* Text content shifted by horizontal scroll */
         int tx = ta_x + gutter;
         int len = my_strlen(note_buf[abs_line]);
+        /* cx_px accumulates the actual pixel X for variable-width / emoji chars */
+        int cx_px = tx;
         for (int col = 0; col < vis_cols; col++) {
             int abs_col = note_scroll_x + col;
             if (abs_col >= len) break;
@@ -338,14 +330,31 @@ void draw_notepad(struct Window* w) {
             }
             u32 fg = in_sel ? 0xFFFFFF : 0xD4D4D4;
             u32 bg = in_sel ? 0x264F78 : 0x1E1E1E;
-            gui_char(note_buf[abs_line][abs_col], tx + col * c_adv, ly, fg, bg);
+            int cw_drawn = gui_char(note_buf[abs_line][abs_col], cx_px, ly, fg, bg);
+            cx_px += cw_drawn;
+            if (cx_px >= tx + ed_w - gutter) break; /* clip to editor width */
         }
 
-        /* Blinking cursor */
+        /* Blinking cursor — position based on accumulated pixel offset */
         if (note_active && abs_line == note_cy && ((ticks / 40) & 1)) {
-            int rel_cx = note_cx - note_scroll_x;
-            if (rel_cx >= 0 && rel_cx <= vis_cols) {
-                gui_rect(tx + rel_cx * c_adv, ly, 2, 14, 0xFFFFFF);
+            /* Recompute cursor pixel X by walking chars up to note_cx */
+            int cur_px = tx;
+            int from = note_scroll_x;
+            int to   = (note_cx < from) ? from : note_cx;
+            for (int ci = from; ci < to; ci++) {
+                u8 uc = (u8)note_buf[abs_line][ci];
+                int cw_c = c_adv;
+                if (uc >= EMOJI_BASE_CHAR && uc < (u8)(EMOJI_BASE_CHAR + EMOJI_MAX_COUNT)) {
+                    cw_c = 15;
+                } else if (font_loaded && sys_font) {
+                    int w_g = sys_font->width[uc];
+                    if (w_g <= 0) w_g = sys_font->def_width ? sys_font->def_width : 8;
+                    cw_c = w_g + 1;
+                }
+                cur_px += cw_c;
+            }
+            if (cur_px - tx >= 0 && cur_px - tx <= ed_w - gutter) {
+                gui_rect(cur_px, ly, 2, 14, 0xFFFFFF);
             }
         }
     }
@@ -672,7 +681,7 @@ void notepad_key(char c, struct Window* w) {
     }
 
     /* Regular printable character (no forced wrap, horizontal scrollbar handles long lines) */
-    if (c >= 32 && c <= 126) {
+    if (is_brick_printable((u8)c)) {
         int sy, sx, ey, ex;
         if (note_sel_norm(&sy, &sx, &ey, &ex)) note_delete_selection();
         int len = my_strlen(note_buf[note_cy]);
