@@ -59,7 +59,7 @@ void draw_setup(struct Window* w) {
     gui_rect(cx, cy, side_w, ch, 0x000080);
     gui_print("BrickOS", cx + 16, cy + 24, 0xFFFFFF);
     gui_print("Setup Wizard", cx + 16, cy + 42, 0x90C0FF);
-    gui_print("Version 2.0", cx + 16, cy + 60, 0x90C0FF);
+    gui_print("Version 3.0", cx + 16, cy + 60, 0x90C0FF);
 
     /* Main content area */
     int mx = cx + side_w + 14;
@@ -212,7 +212,7 @@ void draw_setup(struct Window* w) {
         gui_hline(mx, cy + 32, mw, 0x808080);
         gui_hline(mx, cy + 33, mw, 0xFFFFFF);
 
-        gui_print("Congratulations! BrickOS 2.0 has", mx, cy + 50, 0x000000);
+        gui_print("Congratulations! BrickOS 3.0 has", mx, cy + 50, 0x000000);
         gui_print("been successfully installed on", mx, cy + 66, 0x000000);
         gui_print("your selected hard disk!", mx, cy + 82, 0x000000);
         gui_print("Before rebooting please", mx, cy + 104, 0x000000);
