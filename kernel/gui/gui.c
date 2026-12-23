@@ -1,4 +1,5 @@
 #include "gui.h"
+#include "emoji_data.h"
 
 static int clip_enabled = 0;
 static int clip_x1 = 0, clip_y1 = 0, clip_x2 = 800, clip_y2 = 600;
@@ -55,8 +56,65 @@ void gui_vline(int x, int y, int h, u32 c) {
     for (int j = 0; j < h; j++) gui_pixel(x, y + j, c);
 }
 
+static u32 gui_get_pixel(int x, int y) {
+    if (!backbuf || x < 0 || x >= fw || y < 0 || y >= fh) return 0;
+    u8* p = backbuf + y * fpitch + x * (fbpp / 8);
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16);
+}
+
+static void gui_blend_argb(int x, int y, u32 argb, u32 bg_override) {
+    u32 a = (argb >> 24) & 0xFF;
+    if (a == 0) return;
+    if (a == 255) {
+        gui_pixel(x, y, argb & 0xFFFFFF);
+        return;
+    }
+    u32 dst = (bg_override != 0xFFFFFFFF) ? bg_override : gui_get_pixel(x, y);
+    u32 sr = (argb >> 16) & 0xFF, sg = (argb >> 8) & 0xFF, sb = argb & 0xFF;
+    u32 dr = (dst >> 16) & 0xFF, dg = (dst >> 8) & 0xFF, db = dst & 0xFF;
+    u32 ia = 255 - a;
+    u32 rr = (sr * a + dr * ia) / 255;
+    u32 rg = (sg * a + dg * ia) / 255;
+    u32 rb = (sb * a + db * ia) / 255;
+    gui_pixel(x, y, (rr << 16) | (rg << 8) | rb);
+}
+
+void gui_draw_emoji16(int idx, int px, int py, u32 bg) {
+    if (idx < 0 || idx >= EMOJI_COUNT) return;
+    if (bg != 0xFFFFFFFF) gui_rect(px, py, 16, 16, bg);
+    const u32* data = emoji_16[idx];
+    for (int r = 0; r < 16; r++) {
+        for (int c = 0; c < 16; c++) {
+            gui_blend_argb(px + c, py + r, data[r * 16 + c], bg);
+        }
+    }
+}
+
+void gui_draw_emoji24(int idx, int px, int py) {
+    if (idx < 0 || idx >= EMOJI_COUNT) return;
+    const u32* data = emoji_24[idx];
+    for (int r = 0; r < 24; r++) {
+        for (int c = 0; c < 24; c++) {
+            gui_blend_argb(px + c, py + r, data[r * 24 + c], 0xFFFFFFFF);
+        }
+    }
+}
+
+const char* gui_emoji_name(int idx) {
+    if (idx < 0 || idx >= EMOJI_COUNT) return "";
+    return emoji_names[idx];
+}
+
+int gui_emoji_count(void) {
+    return EMOJI_COUNT;
+}
+
 int gui_char(char ch, int px, int py, u32 fg, u32 bg) {
     u8 uc = (u8)ch;
+    if (uc >= EMOJI_CHAR_BASE && uc < EMOJI_CHAR_BASE + EMOJI_COUNT) {
+        gui_draw_emoji16(uc - EMOJI_CHAR_BASE, px, py, bg);
+        return 15;
+    }
     struct LoadedFont* lf = cur_font();
     if (lf) {
         int w = lf->width[uc];
@@ -125,9 +183,12 @@ int gui_str_width(const char* s) {
     struct LoadedFont* lf = cur_font();
     while (*s) {
         if (*s != '\n') {
+            u8 uc = (u8)*s;
             int cw = 8;
-            if (lf) {
-                cw = lf->width[(u8)*s];
+            if (uc >= EMOJI_CHAR_BASE && uc < EMOJI_CHAR_BASE + EMOJI_COUNT) {
+                cw = 16;
+            } else if (lf) {
+                cw = lf->width[uc];
                 if (cw == 0) cw = lf->def_width ? lf->def_width : 8;
             }
             w += cw + 1;
@@ -197,6 +258,52 @@ void gui_btn(int x, int y, int w, int h, const char* label, int pressed) {
     int ll = gui_str_width(label);
     int fh_b = (font_loaded && sys_font) ? sys_font->height : 16;
     gui_print(label, x + (w - ll) / 2 + (pressed ? 1 : 0), y + (h - fh_b) / 2 + (pressed ? 1 : 0), 0x000000);
+}
+
+/*
+ * gui_char_adv: returns the pixel advance width of a single char
+ * (accounting for emoji = 16, normal font = 8 or 9).
+ */
+static int gui_char_adv(u8 uc) {
+    if (uc >= EMOJI_CHAR_BASE && uc < (u8)(EMOJI_CHAR_BASE + EMOJI_COUNT))
+        return 16;
+    struct LoadedFont* lf = cur_font();
+    if (lf) {
+        int w = lf->width[uc];
+        return (w > 0) ? w : (lf->def_width ? lf->def_width : 8);
+    }
+    return 8;
+}
+
+/*
+ * gui_input_draw: render a text-input string inside a box starting at (bx,by),
+ * clipped to max_px wide. Draws each char with correct advance (emoji=16px).
+ * Returns the pixel X of the cursor after `cursor_at` chars (-1 to skip cursor).
+ */
+int gui_input_draw(const char* text, int bx, int by, int max_px, u32 fg, u32 bg, int cursor_at) {
+    int cx = bx;
+    int len = 0;
+    while (text[len]) len++;
+    int cursor_x = bx;
+    for (int i = 0; i < len; i++) {
+        int adv = gui_char_adv((u8)text[i]);
+        if (cx + adv > bx + max_px) break;
+        if (i == cursor_at) cursor_x = cx;
+        gui_char(text[i], cx, by, fg, bg);
+        cx += adv;
+    }
+    if (cursor_at >= len) cursor_x = cx;
+    return cursor_x;
+}
+
+/*
+ * gui_input_px_offset: return the pixel X offset of char index `idx` in `text`.
+ */
+int gui_input_px_offset(const char* text, int idx) {
+    int px = 0;
+    for (int i = 0; i < idx && text[i]; i++)
+        px += gui_char_adv((u8)text[i]);
+    return px;
 }
 
 void gui_flip(void) {
