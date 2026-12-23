@@ -3,6 +3,7 @@
 #include "../../kernel/drivers/fat.h"
 #include "../../kernel/gui/wm.h"
 #include "app_explorer.hpp"
+#include "app_recyclebin.hpp"
 
 static int expl_sel_idx = -1;
 static int expl_last_idx = -1;
@@ -343,9 +344,9 @@ static void iso9660_scan_all(void) {
 
 static const char cd_readme_text[] =
     "=========================================\r\n"
-    "  BrickOS 2.0 Installation Disc (D:)\r\n"
+    "  BrickOS 3.0 Installation Disc (D:)\r\n"
     "=========================================\r\n\r\n"
-    "Welcome to BrickOS 2.0!\r\n"
+    "Welcome to BrickOS 3.0!\r\n"
     "Build: 2026112715\r\n"
     "Architecture: x86 32-bit Protected Mode\r\n\r\n"
     "To install BrickOS onto your hard disk,\r\n"
@@ -360,7 +361,7 @@ static const char cd_autorun_text[] =
     "[autorun]\r\n"
     "open=SETUP.EXE\r\n"
     "icon=SETUP.EXE,0\r\n"
-    "label=BrickOS 2.0 Setup CD\r\n";
+    "label=BrickOS 3.0 Setup CD\r\n";
 
 static const char cd_grub_text[] =
     "set timeout=0\r\n"
@@ -736,7 +737,9 @@ void draw_explorer(struct Window* w) {
                 int is_txt = !is_dir && (e[8] == 'T' && e[9] == 'X' && e[10] == 'T');
                 int is_inf = !is_dir && (e[8] == 'I' && e[9] == 'N' && e[10] == 'F');
                 int is_bin = !is_dir && (e[8] == 'B' && e[9] == 'I' && e[10] == 'N');
-                int is_bmp = !is_dir && (e[8] == 'B' && e[9] == 'M' && e[10] == 'P');
+                int is_bmp = !is_dir && ((e[8] == 'B' && e[9] == 'M' && e[10] == 'P') ||
+                                         (e[8] == 'P' && e[9] == 'N' && e[10] == 'G') ||
+                                         (e[8] == 'J' && e[9] == 'P' && (e[10] == 'G' || e[10] == 'E')));
 
                 int ix = px + 2, iy = fy + 2;
                 if (is_dir) {
@@ -979,8 +982,9 @@ void explorer_copy_cd_to_dir(int f_idx, int dir_clust) {
         if (f_idx >= 0 && f_idx < vol->file_count) {
             struct IsoFileEntry* fe = &vol->files[f_idx];
             if (!fe->is_dir) {
-                static u8 fbuf[400 * 1024];
-                int r = iso9660_read_file(vol->drive_idx, fe->lba, fe->size, fbuf, sizeof(fbuf));
+                u8* fbuf = (u8*)0x3800000u;
+                int max_copy = 16 * 1024 * 1024;
+                int r = iso9660_read_file(vol->drive_idx, fe->lba, fe->size, fbuf, max_copy);
                 if (r >= 0) {
                     fat_write_file_in(dir_clust, fe->name, fbuf, r);
                     fat_flush_to_hdd();
@@ -1016,7 +1020,9 @@ static void explorer_open_c_entry(u8* e, const char* nm) {
         return;
     }
     int is_bin = (e[8]=='B' && e[9]=='I' && e[10]=='N');
-    int is_bmp = (e[8]=='B' && e[9]=='M' && e[10]=='P');
+    int is_bmp = ((e[8]=='B' && e[9]=='M' && e[10]=='P') ||
+                  (e[8]=='P' && e[9]=='N' && e[10]=='G') ||
+                  (e[8]=='J' && e[9]=='P' && (e[10]=='G' || e[10]=='E')));
     if (is_bmp) open_bmp_viewer(nm);
     else if (!is_bin) open_file_in_notepad(nm);
 }
@@ -1117,7 +1123,7 @@ void explorer_key(char c, struct Window* w) {
             if (expl_ren_len > 0) {
                 expl_ren_buf[--expl_ren_len] = 0;
             }
-        } else if (c >= 32 && c <= 126 && expl_ren_len < 42) {
+        } else if (is_brick_printable((u8)c) && expl_ren_len < 42) {
             expl_ren_buf[expl_ren_len++] = c;
             expl_ren_buf[expl_ren_len] = 0;
         }
@@ -1185,7 +1191,9 @@ void explorer_key(char c, struct Window* w) {
 
     /* Delete (127): Delete */
     if ((c == 127 || c == 0x7F) && sel_name[0] && expl_drive == 0) {
-        fat_delete_in(expl_dir_clust, sel_name);
+        if (recycle_move_to_bin(expl_dir_clust, sel_name) != 0) {
+            fat_delete_in(expl_dir_clust, sel_name);
+        }
         expl_sel_idx = -1;
         return;
     }
