@@ -9,9 +9,9 @@ extern "C" {
 
 #define MAX_CANVAS_W 800
 #define MAX_CANVAS_H 600
-/* Umieszczamy canvas na 10 MB (0xA00000) i scratch na 12 MB (0xC00000) — gwarantowane w fizycznej pamieci RAM */
-#define PAINT_CANVAS ((u32*)0xA00000)
-#define PAINT_SCRATCH ((u8*)0xC00000)
+/* Umieszczamy canvas i scratch bezpiecznie powyzej backbuf (safe_mem_base + 8 MB / 10 MB) */
+#define PAINT_CANVAS ((u32*)(safe_mem_base + 0x800000u))
+#define PAINT_SCRATCH ((u8*)(safe_mem_base + 0xA00000u))
 
 extern int paint_dirty;
 extern int paint_dir_clust;
