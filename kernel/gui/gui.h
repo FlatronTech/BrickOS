@@ -23,6 +23,13 @@ void gui_print_bg(const char* s, int px, int py, u32 fg, u32 bg);
 void gui_print_clipped(const char* s, int px, int py, u32 fg, int max_x);
 void gui_btn(int x, int y, int w, int h, const char* label, int pressed);
 void gui_flip(void);
+/* Text-input helpers (variable-width / emoji aware) */
+int  gui_input_draw(const char* text, int bx, int by, int max_px, u32 fg, u32 bg, int cursor_at);
+int  gui_input_px_offset(const char* text, int idx);
+void gui_draw_emoji16(int idx, int px, int py, u32 bg);
+void gui_draw_emoji24(int idx, int px, int py);
+const char* gui_emoji_name(int idx);
+int  gui_emoji_count(void);
 
 #ifdef __cplusplus
 }
