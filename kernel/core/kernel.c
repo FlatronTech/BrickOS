@@ -6,6 +6,7 @@
 #include "../drivers/drv_mouse.h"
 #include "../drivers/fat.h"
 #include "../drivers/drv_ide.h"
+#include "../drivers/drv_sound.h"
 #include "../gui/gui.h"
 #include "../gui/wm.h"
 #include "../gui/default_font.h"
@@ -32,6 +33,13 @@ u32  install_kernel_size  = 0;
 u8*  install_ramdisk_data = 0;
 u32  install_ramdisk_size = 0;
 int  iso_boot_mode        = 0;
+
+u8*  doom_wad_data        = 0;
+u32  doom_wad_size        = 0;
+u32  safe_mem_base        = 0x1000000;
+volatile int doom_fullscreen_active = 0;
+volatile int alt_held = 0;
+volatile int alt_tab_pending = 0;
 
 struct LoadedFont font_storage;
 struct LoadedFont* sys_font = &font_storage;
@@ -99,15 +107,154 @@ void serial_print_dec(u32 val) {
     }
 }
 
+static void bsod_fill(int x, int y, int w, int h, u32 col) {
+    if (!fb || fw <= 0 || fh <= 0) return;
+    for (int py = y; py < y + h; py++) {
+        if (py < 0 || py >= fh) continue;
+        u32* dst = (u32*)(fb + py * fpitch);
+        for (int px = x; px < x + w; px++) {
+            if (px >= 0 && px < fw) dst[px] = col;
+        }
+    }
+}
+
+static void bsod_char(int x, int y, char c, u32 col) {
+    if (!fb || !font_loaded || !sys_font) return;
+    u8 uc = (u8)c;
+    int w = sys_font->width[uc] ? sys_font->width[uc] : sys_font->def_width;
+    if (w <= 0 || w > 16) w = 8;
+    for (int row = 0; row < 16; row++) {
+        int py = y + row;
+        if (py < 0 || py >= fh) continue;
+        u16 bits = sys_font->bitmap[uc][row];
+        u32* dst = (u32*)(fb + py * fpitch);
+        for (int col_i = 0; col_i < w; col_i++) {
+            if (bits & (1u << (15 - col_i))) {
+                int px = x + col_i;
+                if (px >= 0 && px < fw) dst[px] = col;
+            }
+        }
+    }
+}
+
+static void bsod_print(int x, int y, const char* s, u32 col) {
+    while (s && *s) {
+        bsod_char(x, y, *s, col);
+        if (font_loaded && sys_font) {
+            u8 uc = (u8)*s;
+            x += (sys_font->width[uc] ? sys_font->width[uc] : sys_font->def_width) + 1;
+        } else {
+            x += 8;
+        }
+        s++;
+    }
+}
+
+static void bsod_hex_str(u32 v, char* out) {
+    const char* h = "0123456789ABCDEF";
+    out[0] = '0'; out[1] = 'x';
+    for (int i = 0; i < 8; i++) out[2 + i] = h[(v >> (28 - i * 4)) & 0xF];
+    out[10] = 0;
+}
+
+void kernel_bsod(const char* stop_name, u32 stop_code, u32 eip, u32 err_code) {
+    __asm__ volatile("cli");
+    serial_print("\n[BSOD] ");
+    serial_print(stop_name ? stop_name : "FATAL_SYSTEM_ERROR");
+    serial_print(" STOP=0x"); serial_print_hex(stop_code);
+    serial_print(" EIP=0x"); serial_print_hex(eip);
+    serial_print(" ERR=0x"); serial_print_hex(err_code);
+    serial_print("\n");
+
+    if (fb && fw > 0 && fh > 0) {
+        int x0 = (fw > 640) ? 80 : 32;
+        int y0 = (fh > 480) ? 80 : 32;
+        bsod_fill(0, 0, fw, fh, 0x0000AAu);
+
+        /* Classic white title badge */
+        bsod_fill(x0, y0, 90, 22, 0xC0C0C0u);
+        bsod_print(x0 + 12, y0 + 3, "BrickOS", 0x0000AAu);
+
+        int y = y0 + 42;
+        bsod_print(x0, y, "A problem has been detected and BrickOS has been shut down to prevent", 0xFFFFFFu); y += 20;
+        bsod_print(x0, y, "damage to your computer.", 0xFFFFFFu); y += 34;
+
+        bsod_print(x0, y, stop_name ? stop_name : "CRITICAL_SYSTEM_EXCEPTION", 0xFFFF80u); y += 32;
+
+        bsod_print(x0, y, "If this is the first time you've seen this Stop error screen,", 0xFFFFFFu); y += 20;
+        bsod_print(x0, y, "restart your computer. If this screen appears again, check hardware", 0xFFFFFFu); y += 20;
+        bsod_print(x0, y, "or close unstable software.", 0xFFFFFFu); y += 34;
+
+        char hex1[12], hex2[12], hex3[12];
+        bsod_hex_str(stop_code, hex1);
+        bsod_hex_str(eip, hex2);
+        bsod_hex_str(err_code, hex3);
+
+        bsod_print(x0, y, "Technical information:", 0xFFFFFFu); y += 22;
+        bsod_print(x0, y, "*** STOP:", 0xFFFFFFu);
+        bsod_print(x0 + 95, y, hex1, 0xFFFFFFu);
+        bsod_print(x0 + 205, y, "(EIP:", 0xFFFFFFu);
+        bsod_print(x0 + 255, y, hex2, 0xFFFFFFu);
+        bsod_print(x0 + 365, y, "ERR:", 0xFFFFFFu);
+        bsod_print(x0 + 410, y, hex3, 0xFFFFFFu);
+        bsod_print(x0 + 510, y, ")", 0xFFFFFFu);
+        y += 40;
+
+        bsod_print(x0, y, "Press R to Restart or S to Shut Down.", 0xFFFFFFu);
+    }
+
+    /* Poll keyboard directly without interrupts (prevents triple fault & allows clean reboot) */
+    for (;;) {
+        if (inb(0x64) & 1) {
+            u8 sc = inb(0x60);
+            if (sc == 0x13) { /* 'R' */
+                outb(0x64, 0xFE);
+            } else if (sc == 0x1F) { /* 'S' */
+                system_shutdown();
+            }
+        }
+        __asm__ volatile("pause");
+    }
+}
+
+void cpu_triple_fault(void) {
+    __asm__ volatile("cli");
+    static const struct { u16 lim; u32 base; } __attribute__((packed)) null_idtr = { 0, 0 };
+    __asm__ volatile("lidt %0\n int $3\n" :: "m"(null_idtr));
+    for (;;) __asm__ volatile("hlt");
+}
+
 void exc_handler(int v) {
     __asm__ volatile("cli");
-    u8* m = (u8*)VGA_MEMORY;
-    const char* h = "0123456789ABCDEF";
-    m[0] = 'E'; m[1] = 0x4F; m[2] = 'X'; m[3] = 0x4F;
-    m[4] = 'C'; m[5] = 0x4F; m[6] = ' '; m[7] = 0x4F;
-    m[8] = h[(v >> 4) & 15]; m[9] = 0x4F;
-    m[10] = h[v & 15]; m[11] = 0x4F;
-    for (;;) __asm__ volatile("hlt");
+    u32* sp = (u32*)&v;
+    int has_err = (v == 8 || v == 10 || v == 11 || v == 12 || v == 13 || v == 14 || v == 17);
+    u32 err = has_err ? sp[1] : 0;
+    u32 eip = has_err ? sp[2] : sp[1];
+
+    static const char* exc_names[20] = {
+        "DIVIDE_BY_ZERO",
+        "SINGLE_STEP_DEBUG",
+        "NON_MASKABLE_INTERRUPT",
+        "BREAKPOINT_EXCEPTION",
+        "OVERFLOW_EXCEPTION",
+        "BOUND_RANGE_EXCEEDED",
+        "INVALID_OPCODE",
+        "DEVICE_NOT_AVAILABLE_FPU",
+        "DOUBLE_FAULT",
+        "COPROCESSOR_SEGMENT_OVERRUN",
+        "INVALID_TSS",
+        "SEGMENT_NOT_PRESENT",
+        "STACK_SEGMENT_FAULT",
+        "GENERAL_PROTECTION_FAULT",
+        "PAGE_FAULT_IN_NONPAGED_AREA",
+        "RESERVED_EXCEPTION",
+        "X87_FLOATING_POINT_ERROR",
+        "ALIGNMENT_CHECK",
+        "MACHINE_CHECK",
+        "SIMD_FLOATING_POINT_ERROR"
+    };
+    const char* name = (v >= 0 && v < 20) ? exc_names[v] : "UNHANDLED_CPU_EXCEPTION";
+    kernel_bsod(name, 0x000000E0u + (u32)v, eip, err);
 }
 
 #define EXC(n) void __attribute__((naked)) exc##n(void){__asm__ volatile("pushl $" #n "\n movl %0,%%eax\n call *%%eax\n"::"i"(exc_handler));}
@@ -154,6 +301,7 @@ void tick_handler(void) { ticks++; }
 
 static int shift_held = 0;
 static int ctrl_held = 0;
+static int e0_prefix = 0;
 
 static char sc2asc(int sc) {
     static const char lo[] = "1234567890-=";
@@ -161,11 +309,15 @@ static char sc2asc(int sc) {
 
     if (sc == 0x2A || sc == 0x36) { shift_held = 1; return 0; }
     if (sc == 0x1D) { ctrl_held = 1; return 0; }
+    if (sc == 0x38) { alt_held = 1; return 0; }
     if (sc == 0x1C) return '\n';
     if (sc == 0x0E) return '\b';
     if (sc == 0x39) return ' ';
-    if (sc == 0x0F) return '\t';
-    if (sc == 0x34) return shift_held ? '>' : '.';
+    if (sc == 0x0F) {
+        if (alt_held) { alt_tab_pending = 1; return 0; }
+        return '\t';
+    }
+    if (sc == 0x34) return ctrl_held ? KEY_EMOJI_PICKER : (shift_held ? '>' : '.');
     if (sc == 0x33) return shift_held ? '<' : ',';
     if (sc == 0x35) return shift_held ? '?' : '/';
     if (sc == 0x27) return shift_held ? ':' : ';';
@@ -204,14 +356,19 @@ static char sc2asc(int sc) {
 
 void kbd_handler(void) {
     u8 sc = inb(0x60);
+    if (doom_fullscreen_active) {
+        doom_push_scancode(sc);
+        return;
+    }
     serial_print("[KBD] scancode: ");
     serial_print_hex(sc);
     serial_print("\n");
-    if (sc == 0xE0) return;
+    if (sc == 0xE0) { return; } /* skip extended prefix bytes */
     if (sc & 0x80) {
         int s = sc & 0x7F;
         if (s == 0x2A || s == 0x36) shift_held = 0;
         if (s == 0x1D) ctrl_held = 0;
+        if (s == 0x38) alt_held = 0;
         return;
     }
     char c = sc2asc(sc);
@@ -416,6 +573,27 @@ static u8 bcd2bin(u8 val) {
     return ((val >> 4) * 10) + (val & 0x0F);
 }
 
+void get_rtc_date(int* out_day, int* out_month, int* out_year) {
+    while (cmos_read(0x0A) & 0x80) {}
+    u8 d = cmos_read(0x07);
+    u8 m = cmos_read(0x08);
+    u8 y = cmos_read(0x09);
+    u8 c = cmos_read(0x32);
+    u8 reg_b = cmos_read(0x0B);
+    if (!(reg_b & 0x04)) {
+        d = (u8)((d & 0x0F) + ((d >> 4) * 10));
+        m = (u8)((m & 0x0F) + ((m >> 4) * 10));
+        y = (u8)((y & 0x0F) + ((y >> 4) * 10));
+        c = (u8)((c & 0x0F) + ((c >> 4) * 10));
+    }
+    int year = (c >= 19 && c <= 21) ? (c * 100 + y) : (2000 + y);
+    if (d < 1 || d > 31) d = 1;
+    if (m < 1 || m > 12) m = 1;
+    if (out_day)   *out_day = d;
+    if (out_month) *out_month = m;
+    if (out_year)  *out_year = year;
+}
+
 void get_rtc_time(char* out) {
     while (cmos_read(0x0A) & 0x80) {}
     u8 s = cmos_read(0x00);
@@ -555,13 +733,14 @@ void system_shutdown(void) {
     outw(0x4004, 0x3400); /* VirtualBox */
     outw(0x1004, 0x3C00); /* VMware ACPI PM1a fallback */
 
-    /* 3. If hardware did not power off immediately, blank screen cleanly and halt */
+    /* 3. If hardware did not power off immediately, show safe-to-turn-off screen without cli;hlt (avoids VMware vCPU disabled popup) */
     gui_reset_clip();
     gui_rect(0, 0, fw, fh, 0x000000);
+    gui_print("It is now safe to turn off your computer.", (fw > 320) ? (fw / 2 - 140) : 20, fh / 2 - 8, 0xFF8000);
     gui_flip();
 
     for (;;) {
-        __asm__ volatile("hlt");
+        __asm__ volatile("pause");
     }
 }
 
@@ -632,31 +811,42 @@ void kernel_main(u32 magic, multiboot_info_t* mbi) {
         }
 
         if ((mbi->flags & MULTIBOOT_INFO_MODS) && mbi->mods_count > 0 && mbi->mods_addr) {
-            multiboot_module_t* mod = (multiboot_module_t*)mbi->mods_addr;
-            ramdisk = (u8*)mod->mod_start;
-
-            /* ISO boot: modules[1] = kernel.elf copy, modules[2] = ramdisk copy */
-            if (mbi->mods_count >= 2) {
-                multiboot_module_t* m1 = (multiboot_module_t*)mbi->mods_addr + 1;
-                install_kernel_data = (u8*)m1->mod_start;
-                install_kernel_size = m1->mod_end - m1->mod_start;
-            }
-            if (mbi->mods_count >= 3) {
-                multiboot_module_t* m2 = (multiboot_module_t*)mbi->mods_addr + 2;
-                install_ramdisk_data = (u8*)m2->mod_start;
-                install_ramdisk_size = m2->mod_end - m2->mod_start;
-            }
-            if (mbi->mods_count >= 2) iso_boot_mode = 1;
-
-            /* Ensure backbuf does not overlap any Multiboot module */
+            int non_wad_idx = 0;
             u32 max_mod_end = 0;
             for (u32 mi = 0; mi < mbi->mods_count; mi++) {
                 multiboot_module_t* mm = (multiboot_module_t*)mbi->mods_addr + mi;
+                u8* md = (u8*)mm->mod_start;
+                u32 ms = mm->mod_end - mm->mod_start;
                 if (mm->mod_end > max_mod_end) max_mod_end = mm->mod_end;
+
+                if (ms >= 4 && md[0] == 'I' && md[1] == 'W' && md[2] == 'A' && md[3] == 'D') {
+                    doom_wad_data = md;
+                    doom_wad_size = ms;
+                    serial_print("[DOOM] Found IWAD module at 0x");
+                    serial_print_hex((u32)md);
+                    serial_print(" size=");
+                    serial_print_dec(ms);
+                    serial_print("\n");
+                } else {
+                    if (non_wad_idx == 0) {
+                        ramdisk = md;
+                    } else if (non_wad_idx == 1) {
+                        install_kernel_data = md;
+                        install_kernel_size = ms;
+                        iso_boot_mode = 1;
+                    } else if (non_wad_idx == 2) {
+                        install_ramdisk_data = md;
+                        install_ramdisk_size = ms;
+                    }
+                    non_wad_idx++;
+                }
             }
-            if (max_mod_end > 0x300000) {
-                backbuf = (u8*)((max_mod_end + 0xFFF) & ~0xFFF);
-            }
+            /* Place backbuf and app buffers safely above all Multiboot modules (>= 16 MB) */
+            safe_mem_base = (max_mod_end > 0x1000000) ? ((max_mod_end + 0xFFFFu) & ~0xFFFFu) : 0x1000000u;
+            backbuf = (u8*)safe_mem_base;
+        } else {
+            safe_mem_base = 0x1000000u;
+            backbuf = (u8*)safe_mem_base;
         }
     }
 
@@ -709,6 +899,7 @@ void kernel_main(u32 magic, multiboot_info_t* mbi) {
     interrupts_init();
     fat_init();
     ide_init();
+    drv_sound_init();
 
     /* 6. Load font from ramdisk */
     if (fat_read_file("FONT.BIN", (u8*)sys_font, sizeof(struct LoadedFont)) > 0) {
