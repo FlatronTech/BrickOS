@@ -16,7 +16,7 @@ void term_init(void) {
     term_active = 0;
     term_cmdlen = 0;
     term_cmd[0] = 0;
-    term_print("BrickOS Terminal v2.0\nType 'help' for commands\n");
+    term_print("BrickOS Terminal v3.0\nType 'help' for commands\n");
 }
 
 void term_clear_screen(void) {
@@ -124,8 +124,8 @@ static void term_cmd_fastfetch(void) {
 
     term_print("  [##][##]  -------------------------\n");
 
-    term_print("  [##][##]  OS: BrickOS 2.0\n");
-    term_print("  [##][##]  Kernel: Brick2.0\n");
+    term_print("  [##][##]  OS: BrickOS 3.0\n");
+    term_print("  [##][##]  Kernel: Brick3.0\n");
 
     term_print("            Uptime: ");
     u32 sec = ticks / 100;
@@ -221,11 +221,23 @@ void term_exec(const char* cmd) {
         term_print("  reboot    - restart system\n");
         term_print("  shutdown  - power off system\n");
         term_print("  vesainfo  - VESA framebuffer info\n");
+        term_print("  doom      - launch original DOOM\n");
+        term_print("  triplefault - trigger CPU triple fault\n");
         return;
     }
 
     if (!my_strcmp(cmd, "fastfetch") || !my_strcmp(cmd, "fetch")) {
         term_cmd_fastfetch();
+        return;
+    }
+
+    if (!my_strcmp(cmd, "doom")) {
+        open_app(APP_DOOM);
+        return;
+    }
+
+    if (!my_strcmp(cmd, "triplefault")) {
+        cpu_triple_fault();
         return;
     }
 
@@ -378,8 +390,10 @@ void draw_terminal(struct Window* w) {
 
     for (int line = 0; line < max_vis_lines; line++) {
         int ly = py0 + line * 16;
+        int cx = px;
         for (int col = 0; term_screen[line][col] && col < TERM_COLS; col++) {
-            gui_char(term_screen[line][col], px + col * c_adv, ly, 0xCCCCCC, 0x0C0C0C);
+            int adv = gui_char(term_screen[line][col], cx, ly, 0xCCCCCC, 0x0C0C0C);
+            cx += adv;
         }
     }
 
@@ -389,12 +403,10 @@ void draw_terminal(struct Window* w) {
         gui_print_bg("$ ", px, pl, 0x00FF00, 0x0C0C0C);
         int pw = gui_str_width("$ ");
 
-        for (int i = 0; i < term_cmdlen && i < 60; i++) {
-            gui_char(term_cmd[i], px + pw + i * c_adv, pl, 0xFFFFFF, 0x0C0C0C);
-        }
+        int cur_x = gui_input_draw(term_cmd, px + pw, pl, cw - pw - 4, 0xFFFFFF, 0x0C0C0C, term_cmdlen);
 
         if (term_active && ((ticks / 40) & 1)) {
-            gui_rect(px + pw + term_cmdlen * c_adv, pl + 1, 8, 14, 0x00FF00);
+            gui_rect(cur_x, pl + 1, 8, 14, 0x00FF00);
         }
     }
     gui_set_active_font(0);
@@ -426,12 +438,12 @@ void terminal_key(char c) {
         for (int i = 0; text_clipboard[i] && term_cmdlen < 60; i++) {
             char ch = text_clipboard[i];
             if (ch == '\n' || ch == '\r') break;
-            if (ch >= 32 && ch <= 126) {
+            if (is_brick_printable((u8)ch)) {
                 term_cmd[term_cmdlen++] = ch;
                 term_cmd[term_cmdlen] = 0;
             }
         }
-    } else if (c >= 32 && c <= 126) {
+    } else if (is_brick_printable((u8)c)) {
         if (term_cmdlen < 60) {
             term_cmd[term_cmdlen++] = c;
             term_cmd[term_cmdlen] = 0;
