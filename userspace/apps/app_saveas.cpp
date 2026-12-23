@@ -208,7 +208,7 @@ void saveas_key(char c) {
         if (l > 0) saveas_buf[l - 1] = 0;
         return;
     }
-    if (c >= 32 && c <= 126) {
+    if (is_brick_printable((u8)c)) {
         if (saveas_first_key) {
             saveas_buf[0] = 0;
             saveas_first_key = 0;
