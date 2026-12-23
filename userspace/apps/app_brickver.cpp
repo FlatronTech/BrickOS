@@ -48,7 +48,7 @@ void draw_brickver(struct Window* w) {
 
     /* Title banner */
     gui_print("BrickOS", cx + 64, cy + 14, 0x000080);
-    gui_print("Version 2.0 (Build 2026112715)", cx + 64, cy + 30, 0x000000);
+    gui_print("Version 3.0 \"Prism\" (Build 20261223)", cx + 64, cy + 30, 0x000000);
 
 
     /* Divider */
