@@ -97,7 +97,7 @@ void draw_ctrlpanel(struct Window* w) {
 
     if (ctrlpanel_tab == 0) {
         gui_print("BrickOS System Information", content_x, cy2, 0x000080); cy2 += 22;
-        gui_print("OS Version:", content_x, cy2, 0x000000); gui_print("BrickOS 2.0", lx, cy2, 0x000080); cy2 += 18;
+        gui_print("OS Version:", content_x, cy2, 0x000000); gui_print("BrickOS 3.0", lx, cy2, 0x000080); cy2 += 18;
         gui_print("Architecture:", content_x, cy2, 0x000000); gui_print("x86 32-bit", lx, cy2, 0x000080); cy2 += 18;
         gui_print("Vendor:", content_x, cy2, 0x000000); gui_print("FlatronTech", lx, cy2, 0x000080); cy2 += 18;
         gui_print("Build:", content_x, cy2, 0x000000); gui_print("202610181", lx, cy2, 0x000080); cy2 += 18;
@@ -137,7 +137,7 @@ void draw_ctrlpanel(struct Window* w) {
 
         gui_print("Select Resolution:", content_x, cy2, 0x000000); cy2 += 20;
 
-        int by = get_display_buttons_y(py0);
+        int by = get_display_buttons_y(py0) + 8;
         int cur_idx = (pending_res >= 0 && pending_res < 4) ? pending_res : 2;
 
         /* Resolution dropdown (combo box) */
@@ -200,6 +200,10 @@ void draw_ctrlpanel(struct Window* w) {
                 gui_vline(bx + sw + 1, by2 - 2, sh + 4, 0x000080);
             }
         }
+
+        int wby = cy2 + 2 * (28 + 12) + 8;
+        gui_print("Desktop Wallpaper:", content_x, wby, 0x000000);
+        gui_btn(content_x, wby + 20, 150, 24, "Choose an image...", 0);
     }
 }
 
@@ -221,7 +225,7 @@ void ctrlpanel_click(struct Window* w, int mx, int my) {
     int content_x = px + 14;
 
     if (ctrlpanel_tab == 1) {
-        int by = get_display_buttons_y(py0);
+        int by = get_display_buttons_y(py0) + 8;
         int dw = 180, dh = 22;
 
         if (res_dropdown_open) {
@@ -280,9 +284,15 @@ void ctrlpanel_click(struct Window* w, int mx, int my) {
             int by2 = cy2 + (i / 4) * (sh + 12);
             if (mx >= bx && mx < bx + sw && my >= by2 && my < by2 + sh) {
                 desktop_color = desk_pal[i];
+                clear_desktop_wallpaper();
                 save_config_to_disk();
                 return;
             }
+        }
+        int wby = cy2 + 2 * (28 + 12) + 8;
+        if (mx >= content_x && mx < content_x + 150 && my >= wby + 20 && my < wby + 44) {
+            open_app(APP_IMGOPEN);
+            return;
         }
     }
 }
@@ -302,7 +312,7 @@ int ctrlpanel_is_hover_link(struct Window* w, int mx, int my) {
     int content_x = px + 14;
 
     if (ctrlpanel_tab == 1) {
-        int by = get_display_buttons_y(py0);
+        int by = get_display_buttons_y(py0) + 8;
         int dw = 180, dh = 22;
         if (mx >= content_x && mx < content_x + dw && my >= by && my < by + dh) return 1;
         if (mx >= content_x + dw + 10 && mx < content_x + dw + 86 && my >= by && my < by + 22) return 1;
