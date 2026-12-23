@@ -10,6 +10,7 @@ extern "C" {
 void open_bmp_viewer(const char* filename);
 void open_bmp_viewer_at(const char* filename, int dir_clust);
 void draw_bmpview(struct Window* w);
+void bmpview_click(struct Window* w, int mx, int my);
 
 #endif
 
